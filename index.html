@@ -96,17 +96,16 @@ label{font-size:12px;color:#7c7a90;font-weight:600;display:block;margin-bottom:5
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js";
-import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, query, collectionGroup, getDocs, getDoc } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore.js";
+import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, query, where, collectionGroup, getDocs, getDoc } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore.js";
 import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-messaging.js";const app = initializeApp({apiKey:"AIzaSyAXKtBIVFazSDS8oY9tj8mmdIgGfiQgLr4",authDomain:"rellikrental.firebaseapp.com",projectId:"rellikrental",storageBucket:"rellikrental.firebasestorage.app",messagingSenderId:"1024695943624",appId:"1:1024695943624:web:aeb499cfd882b49624c0fd"});
 window.VAPID_KEY = "BDJPT75-1EGH11dC5nk7GQV-IjgOceWwhHq0jsgax6XTXAEURjlp9K5uSGMm8X8XRRvx13yV4QiqD508FDJZW7Y";
 var _messaging = null;
 var _fcmMessaging = getMessaging(app);
-window._fb = {auth:getAuth(app),db:getFirestore(app),signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,onAuthStateChanged,sendPasswordResetEmail,collection,collectionGroup,doc,setDoc,deleteDoc,onSnapshot,query,getDocs,getDoc,fcmMessaging:_fcmMessaging,getToken,onMessage};
+window._fb = {auth:getAuth(app),db:getFirestore(app),signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,onAuthStateChanged,sendPasswordResetEmail,collection,collectionGroup,doc,setDoc,deleteDoc,onSnapshot,query,where,getDocs,getDoc,fcmMessaging:_fcmMessaging,getToken,onMessage};
 window.dispatchEvent(new Event('fbReady'));
 </script>
 
 <script>
-var LANDLORD_EMAIL = "admin@rellik.ca";
 var WORKER_URL = 'https://rellikrentals-api.rellikrental.workers.dev';
 var EJS_TEMPLATE = 'template_13v5fan';
 
@@ -214,7 +213,7 @@ var S = {
 
 // ── Firebase helpers ───────────────────────────────────────────────
 var _unsubs = [];
-function unsub(){_unsubs.forEach(function(u){u();});_unsubs=[];if(S._utilUnsub){S._utilUnsub();S._utilUnsub=null;}if(S._reqUnsub){S._reqUnsub();S._reqUnsub=null;}}
+function unsub(){_unsubs.forEach(function(u){u();});_unsubs=[];if(S._utilUnsub){S._utilUnsub();S._utilUnsub=null;}if(S._reqUnsub){S._reqUnsub();S._reqUnsub=null;}if(S._bulUnsub){S._bulUnsub();S._bulUnsub=null;}S._bulLuid=null;}
 
 function subscribeLandlord(uid){
   unsub();
@@ -263,13 +262,16 @@ function subscribeLandlord(uid){
   function subscribeYTDReceipts(){
     var keys=S.tenants.concat(S.formerTenants||[]).map(function(t){return t.email||('noemail_'+t.id);});
     if(keys.length===0)return;
-    keys.forEach(function(key){
+    S.tenants.concat(S.formerTenants||[]).forEach(function(t){
+      var key=t.email||('noemail_'+t.id);
       var p=pid(key);
+      ensureNoEmailOwner(t).then(function(){ // STEP 6: rules need the owner record before a no-email tenant's receipts can be read
       _unsubs.push(snap(f2.query(f2.collection(f2.db,'tenantReceipts/'+p+'/receipts')),function(s){
         var incoming=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
         S.ytdRentReceipts=S.ytdRentReceipts.filter(function(r){return r.tenantEmail!==key;}).concat(incoming);
         render();
       }));
+      });
     });
   }
   S._subscribeYTDReceipts=subscribeYTDReceipts;
@@ -287,12 +289,15 @@ function subscribeTenantPortal(email){
   unsub();
   var f=fb(); var db=f.db; var col=f.collection; var snap=f.onSnapshot; var q=f.query;
   var p=pid(email);
-  _unsubs.push(snap(q(col(db,'tenantProfiles')),function(s){
-    var m=s.docs.find(function(d){return d.data().email===email;});
+  // STEP 6: listen to this tenant's own profile doc only (the rules block reading the whole collection)
+  _unsubs.push(snap(f.doc(db,'tenantProfiles/'+p),function(m){
+    if(!m.exists())m=null;
     if(m){
       var prevMaint=S.tenantProfile&&S.tenantProfile.canMaintenance;
       var prevMgr=S.tenantProfile&&S.tenantProfile.canPropertyManager;
       S.tenantProfile=Object.assign({},m.data(),{id:m.id});
+      if(S.tenantProfile.landlordUid&&S._bulLuid!==S.tenantProfile.landlordUid)subscribeBulletin();
+      if(S.tenantProfile.landlordUid&&(S._reqLuid!==S.tenantProfile.landlordUid||S._reqMaint!==!!S.tenantProfile.canMaintenance))subscribeTenantRequests(S._reqEmail||email);
       if(S.tenantProfile.canMaintenance&&S.tenantProfile.landlordUid&&!prevMaint){
         subscribeTodos(S.tenantProfile.landlordUid);
         subscribeWorkerShifts(S.tenantProfile);
@@ -345,6 +350,40 @@ function subscribeTenantPortal(email){
 
 function fsSet(path,data){var f=fb();return f.setDoc(f.doc(f.db,path),data);}
 function fsDel(path){var f=fb();return f.deleteDoc(f.doc(f.db,path));}
+// STEP 5: whose data tree the signed-in person works in. A partner works in her landlord's tree.
+function treeUid(){if(!S.user)return null;if(S.isPartner&&S.landlordUidForPartner)return S.landlordUidForPartner;return S.user.uid;}
+// STEP 5: invite key index. inviteKeyIndex/{KEY, no dashes} = {landlordUid,keyId,note,used,createdAt}.
+// Signup finds a key with one exact get (no list), so it never needs to know or read the landlord's own key list.
+function normKey(k){return String(k||'').toUpperCase().replace(/[^A-Z0-9]/g,'');}
+function writeKeyIndex(keyDoc,keyId,landlordUid){
+  var n=normKey(keyDoc&&keyDoc.key);if(!n||!landlordUid)return Promise.resolve();
+  return fsSet('inviteKeyIndex/'+n,{landlordUid:landlordUid,keyId:keyId,note:keyDoc.note||'',used:!!keyDoc.used,createdAt:keyDoc.createdAt||new Date().toISOString()});
+}
+// STEP 5: partner index. partnerIndex/{partner email, lowercase} = {landlordUid,email}. Read after sign-in by the partner's own email.
+function writePartnerIndex(email,landlordUid){
+  email=String(email||'').toLowerCase().trim();if(!email||!landlordUid)return Promise.resolve();
+  var f=fb();return f.setDoc(f.doc(f.db,'partnerIndex/'+email),{landlordUid:landlordUid,email:email},{merge:true});
+}
+// STEP 5: one-time per session for a landlord: load own partner email and copy any older invite keys and the partner into the indexes.
+// This is the migration for keys and partners made before the indexes existed (no data is removed).
+function syncLandlordIndexes(uid){
+  if(S._indexesSynced===uid)return;S._indexesSynced=uid;
+  var f=fb();
+  f.getDoc(f.doc(f.db,'users/'+uid+'/settings/partner')).then(function(d){
+    var em=(d&&d.exists()&&(d.data().email||'').toLowerCase().trim())||'';
+    S.partnerEmail=em;
+    if(em)writePartnerIndex(em,uid).catch(function(e){console.warn('[INDEX] partner index write failed:',e);});
+  }).catch(function(e){console.warn('[INDEX] partner settings read failed:',e);});
+  f.getDocs(f.query(f.collection(f.db,'users/'+uid+'/inviteKeys'))).then(function(snap){
+    snap.docs.forEach(function(kd){
+      var k=kd.data()||{};var n=normKey(k.key);
+      if(!n||k.used)return;
+      f.getDoc(f.doc(f.db,'inviteKeyIndex/'+n)).then(function(ix){
+        if(!ix.exists())writeKeyIndex(k,kd.id,uid).catch(function(e){console.warn('[INDEX] key index write failed:',e);});
+      }).catch(function(e){console.warn('[INDEX] key index read failed:',e);});
+    });
+  }).catch(function(e){console.warn('[INDEX] invite key read failed:',e);});
+}
 
 // ── Google Drive ───────────────────────────────────────────────────
 function gdriveUploadReceipt(file, filename, date, property, expType){
@@ -382,7 +421,16 @@ var CCA_CLASSES=[
   {cls:'Class 43',rate:30,desc:'Electrical equipment'},
   {cls:'Other',rate:0,desc:'Custom rate'},
 ];
+// STEP 4: Tax gate. Owner landlord always allowed; any other landlord needs landlords/{uid}.entitlements.tax===true.
+// Partner follows the owner landlord's landlords doc. Tenants and workers never. Hide/lock only, no data is touched.
+function canTax(){
+  if(S.isTenant)return false;
+  if(S.isPartner){var pe=S.partnerOwnerLandlord;return !!(pe&&(pe.owner===true||(pe.entitlements&&pe.entitlements.tax===true)));}
+  if(S.isLandlord)return S.isOwner===true||!!(S.entitlements&&S.entitlements.tax===true);
+  return false;
+}
 function generateYearEndPDF(){
+  if(!canTax()){alert('Tax tools are not turned on for this account.');return;}
   var doc=new window.jspdf.jsPDF();
   var curY=new Date().getFullYear();
   var pg=doc.internal.pageSize;
@@ -587,9 +635,9 @@ function delMortgage(id){if(confirm('Delete this mortgage?'))fsDel('users/'+S.us
 
 function saveTenant(t){
   var p=t.email?pid(t.email):null;
-  var proms=[fsSet('users/'+S.user.uid+'/tenants/'+t.id,t)];
+  var proms=[fsSet('users/'+treeUid()+'/tenants/'+t.id,t)]; // STEP 5: partner saves into her landlord's tree
   if(p){
-    var profileData={email:t.email.toLowerCase(),name:t.name,unit:t.unit,property:t.property||'',rent:t.rent,paid:t.paid,lease:t.lease||'',phone:t.phone||'',dueDate:t.dueDate||'',landlordUid:S.user.uid,canPost:t.canPost||false,canMaintenance:t.canMaintenance||false,canPropertyManager:t.canPropertyManager||false,assignedProperties:t.assignedProperties||[],hourlyRate:Number(t.hourlyRate)||0};
+    var profileData={email:t.email.toLowerCase(),name:t.name,unit:t.unit,property:t.property||'',rent:t.rent,paid:t.paid,lease:t.lease||'',phone:t.phone||'',dueDate:t.dueDate||'',landlordUid:treeUid(),canPost:t.canPost||false,canMaintenance:t.canMaintenance||false,canPropertyManager:t.canPropertyManager||false,assignedProperties:t.assignedProperties||[],hourlyRate:Number(t.hourlyRate)||0};
     // If worker — also sync their assigned properties with unit lists so they can select on shift log
     if(t.canMaintenance||t.canPropertyManager){
       var assignedPropsData=(t.assignedProperties||[]).map(function(pname){
@@ -602,7 +650,7 @@ function saveTenant(t){
   }
   return Promise.all(proms);
 }
-function delTenant(id){return fsDel('users/'+S.user.uid+'/tenants/'+id);}
+function delTenant(id){return fsDel('users/'+treeUid()+'/tenants/'+id);}
 function saveReceipt(r){var d=Object.assign({},r,{previewUrl:null});return fsSet('users/'+S.user.uid+'/receipts/'+r.id,d);}
 function delReceipt(id){return fsDel('users/'+S.user.uid+'/receipts/'+id);}
 function delRentReceipt(tenantEmail,receiptId){if(confirm('Delete this rent receipt?'))return fsDel('tenantReceipts/'+pid(tenantEmail)+'/receipts/'+receiptId);}
@@ -750,7 +798,7 @@ function subscribeWorkerShifts(tp){
   var workerEmail=(tp.email||'').toLowerCase().trim();
   var myId=pid(workerEmail);
   console.log('[SHIFTS] subscribeWorkerShifts. email:',workerEmail,'myId:',myId);
-  _unsubs.push(snap(q(col(db,'users/'+tp.landlordUid+'/payroll')),function(s){
+  _unsubs.push(snap(q(col(db,'users/'+tp.landlordUid+'/payroll'),f.where('workerId','==',myId)),function(s){ // STEP 6: own shifts only
     var all=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
     console.log('[SHIFTS] raw:',all.length,'workerIds:',all.map(function(x){return x.workerId;}),'myId:',myId);
     S.payrollShifts=all
@@ -765,10 +813,8 @@ function subscribeWorkerBudget(tp){
   if(!tp||!tp.landlordUid||!tp.email)return;
   var f=fb();var db=f.db;var col=f.collection;var snap=f.onSnapshot;var q=f.query;
   var myId=pid((tp.email||'').toLowerCase().trim());
-  _unsubs.push(snap(q(col(db,'users/'+tp.landlordUid+'/payrollBudgets')),function(s){
-    var budget=null;
-    s.docs.forEach(function(d){if(d.id===myId)budget=Object.assign({},d.data(),{id:d.id});});
-    S.myBudget=budget;
+  _unsubs.push(snap(f.doc(db,'users/'+tp.landlordUid+'/payrollBudgets/'+myId),function(d){ // STEP 6: own budget doc only
+    S.myBudget=d.exists()?Object.assign({},d.data(),{id:d.id}):null;
     render();
   }));
 }
@@ -789,7 +835,9 @@ function doAddEmployee(){
   var chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   for(var i=0;i<16;i++) key+=chars[Math.floor(Math.random()*chars.length)];
   var keyDoc={key:key,note:note||'Employee',used:false,createdAt:new Date().toISOString()};
-  fsSet('users/'+S.user.uid+'/inviteKeys/'+mkid(),keyDoc);
+  var keyId=mkid(),luid=treeUid();
+  fsSet('users/'+luid+'/inviteKeys/'+keyId,keyDoc);
+  writeKeyIndex(keyDoc,keyId,luid).catch(function(e){console.warn('[INDEX] key index write failed:',e);});
   alert('Employee key generated:\n\n'+key+'\n\nShare this with your new employee. They will use it to sign up.');
 }
 
@@ -855,15 +903,22 @@ function subscribePayroll(uid){
   }));
 }
 
-function saveRequest(r){return fsSet('maintenanceRequests/'+r.id,r);}
+// STEP 5b: maintenance requests live in the landlord's own branch: users/{landlordUid}/maintenanceRequests/{id}
+function reqLandlord(r){return (r&&r.landlordUid)||(S.isTenant?(S.tenantProfile&&S.tenantProfile.landlordUid):treeUid())||'';}
+function reqPath(r){var l=reqLandlord(r);if(!l)throw new Error('No landlord found for this request');return 'users/'+l+'/maintenanceRequests/'+r.id;}
+function saveRequest(r){try{return fsSet(reqPath(r),r);}catch(e){return Promise.reject(e);}}
+function removeRequest(id){
+  var r=S.maintenanceRequests.find(function(x){return x.id===id;})||S.myRequests.find(function(x){return x.id===id;})||{id:id};
+  try{return fsDel(reqPath(r));}catch(e){alert('Could not remove: '+e.message);}
+}
 function updateRequestStatus(id,status){
   var r=S.maintenanceRequests.find(function(x){return x.id===id;})||S.myRequests.find(function(x){return x.id===id;});
   if(!r)return;
   // Notify tenant that their request status changed
   if(r.tenantUid){
-    sendPushNotification(r.tenantUid,true,'🔧 Maintenance Update','Your request "'+r.title+'" is now '+status+'.','maintenance_'+id);
+    sendPushNotification(r.tenantUid,true,'🔧 Maintenance Update','Your request "'+r.title+'" is now '+status+'.','maintenance_'+id,reqLandlord(r));
   }
-  return fsSet('maintenanceRequests/'+id,Object.assign({},r,{status:status}));
+  try{return fsSet(reqPath(r),Object.assign({},r,{status:status}));}catch(e){alert('Could not update: '+e.message);}
 }
 
 function subscribeTodos(uid){
@@ -1082,7 +1137,8 @@ function generateInviteKey(){
     key+=chars[Math.floor(Math.random()*chars.length)];
   }
   var entry={id:mkid(),key:key,note:note,used:false,usedBy:'',createdAt:new Date().toISOString()};
-  fsSet('users/'+S.user.uid+'/inviteKeys/'+entry.id,entry);
+  fsSet('users/'+treeUid()+'/inviteKeys/'+entry.id,entry);
+  writeKeyIndex(entry,entry.id,treeUid()).catch(function(e){console.warn('[INDEX] key index write failed:',e);});
   S.newKeyNote='';
   // Show popup with key
   S._generatedKey=key;
@@ -1091,38 +1147,58 @@ function generateInviteKey(){
 }
 
 function deleteInviteKey(id){
-  if(confirm('Delete this key?')) fsDel('users/'+S.user.uid+'/inviteKeys/'+id);
+  if(!confirm('Delete this key?'))return;
+  var k=S.inviteKeys.find(function(x){return x.id===id;});
+  fsDel('users/'+treeUid()+'/inviteKeys/'+id);
+  if(k&&normKey(k.key))fsDel('inviteKeyIndex/'+normKey(k.key)).catch(function(e){console.warn('[INDEX] key index delete failed:',e);});
 }
 
 function deletePendingUser(id){
   if(confirm('Delete this pending user and all their data?')){
-    fsDel('users/'+S.user.uid+'/pendingUsers/'+id);
+    fsDel('users/'+treeUid()+'/pendingUsers/'+id);
   }
 }
 
 function assignPendingRole(pendingId,role){
   var u=S.pendingUsers.find(function(x){return x.id===pendingId;});
   if(!u)return;
-  var LANDLORD_UID='192dQJClOZShp9wbdDevZUHDR922';
+  var LANDLORD_UID=treeUid(); // STEP 5: partner assigns into her landlord's tree, not her own
   var f=fb();
   // Mark the invite key as used now that landlord is assigning role
   if(u.keyId){
     var matchedKey=S.inviteKeys.find(function(k){return k.id===u.keyId;});
     if(matchedKey){
       f.setDoc(f.doc(f.db,'users/'+LANDLORD_UID+'/inviteKeys/'+u.keyId),Object.assign({},matchedKey,{used:true,usedBy:u.email,usedAt:new Date().toISOString()}));
+      if(normKey(matchedKey.key))f.setDoc(f.doc(f.db,'inviteKeyIndex/'+normKey(matchedKey.key)),{used:true,usedAt:new Date().toISOString()},{merge:true}).catch(function(e){console.warn('[INDEX] mark key used failed:',e);});
     }
   }
   if(role==='tenant'){
     openSheet('addTenant',{name:u.name||'',email:u.email||'',phone:u.phone||'',_pendingId:pendingId});
   }else if(role==='partner'){
     if(confirm('Assign '+u.email+' as partner?')){
+      var oldPartner=S.partnerEmail||'';
       S.partnerEmail=u.email.toLowerCase();
-      savePartnerSettings();
+      savePartnerSettings(oldPartner);
       fsDel('users/'+LANDLORD_UID+'/pendingUsers/'+pendingId);
       render();
     }
   }else if(role==='manager'||role==='maintenance'){
     openSheet('addTenant',{name:u.name||'',email:u.email||'',phone:u.phone||'',_pendingId:pendingId,_grantUid:u.uid,canPropertyManager:role==='manager',canMaintenance:role==='maintenance'||role==='manager',assignedProperties:[]});
+  }else if(role==='landlord'){
+    // STEP 3: promote a pending signup to an independent landlord — roots them in their OWN tree (landlords/{uid}),
+    // deliberately NOT written into this owner's managerIndex or user tree.
+    if(!u.uid){alert('This pending user has no account ID yet — they must finish signup first.');return;}
+    if(confirm('Make '+(u.email||'this user')+' an independent LANDLORD?\n\nThey get their own separate account tree. They will NOT appear under your properties, managers, or tenants. Use this only to onboard another landlord.')){
+      f.setDoc(f.doc(f.db,'landlords/'+u.uid),{
+        owner:false, active:true, entitlements:{},
+        name:u.name||(u.email?u.email.split('@')[0]:''), email:(u.email||'').toLowerCase(),
+        createdAt:new Date().toISOString(), counts:{}
+      }).then(function(){
+        fsDel('users/'+LANDLORD_UID+'/pendingUsers/'+pendingId);
+        alert('✅ '+(u.email||'User')+' is now a landlord with their own account.');
+        render();
+      }).catch(function(e){alert('Could not create landlord: '+(e.code||e.message));});
+    }
   }
 }
 
@@ -1149,58 +1225,17 @@ function loadVendorAliases(uid){
     }).catch(function(){});
   }catch(e){}
 }
-function savePartnerSettings(){
-  var LANDLORD_UID='192dQJClOZShp9wbdDevZUHDR922';
-  fsSet('users/'+LANDLORD_UID+'/settings/partner',{email:S.partnerEmail||''});
-}
-function loadPartnerSettings(){
-  try{
-    var f=fb();
-    var LANDLORD_UID='192dQJClOZShp9wbdDevZUHDR922';
-    f.getDoc(f.doc(f.db,'users/'+LANDLORD_UID+'/settings/partner')).then(function(d){
-      if(d&&d.exists&&d.exists()){
-        S.partnerEmail=(d.data().email||'').toLowerCase().trim();
-        S.landlordUidForPartner=LANDLORD_UID;
-      }
-      S._partnerSettingsLoaded=true;
-      // If auth fired before we loaded partner settings, process the pending user now
-      if(S._pendingAuthUser){
-        var user=S._pendingAuthUser;
-        S._pendingAuthUser=null;
-        if(S.partnerEmail&&user.email.toLowerCase()===S.partnerEmail){
-          S.isTenant=false; S.isPartner=true;
-          subscribeLandlord(LANDLORD_UID);
-          loadPartnerOwnPrefs(user.uid);
-        }else{
-          if(S._pendingWasLoggedOut&&!S.splashDone) S._pendingSplash=true;
-          S.isTenant=true;
-          var f2=fb();
-          f2.setDoc(f2.doc(f2.db,'tenantProfiles/'+pid(user.email.toLowerCase())),{uid:user.uid},{merge:true}).catch(function(){});
-          subscribeTenantPortal(user.email.toLowerCase());
-          if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
-        }
-        initNotifications();
-      }
-      // If user already logged in and matches partner email
-      if(S.user&&S.partnerEmail&&S.user.email.toLowerCase()===S.partnerEmail&&!S.isPartner){
-        S.isTenant=false; S.isPartner=true;
-        subscribeLandlord(LANDLORD_UID);
-        loadPartnerOwnPrefs(S.user.uid);
-      }
-    }).catch(function(){
-      S._partnerSettingsLoaded=true;
-      if(S._pendingAuthUser){
-        var user=S._pendingAuthUser; S._pendingAuthUser=null;
-        S.isTenant=true;
-        subscribeTenantPortal(user.email.toLowerCase());
-        if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
-        initNotifications();
-      }
-    });
-  }catch(e){S._partnerSettingsLoaded=true;}
+function savePartnerSettings(oldEmail){
+  // STEP 5: saved under the signed-in landlord's own tree, plus the partner index the sign-in gate reads
+  var luid=treeUid();if(!luid)return;
+  fsSet('users/'+luid+'/settings/partner',{email:S.partnerEmail||''});
+  if(oldEmail&&oldEmail!==S.partnerEmail)fsDel('partnerIndex/'+oldEmail).catch(function(e){console.warn('[INDEX] old partner index delete failed:',e);});
+  if(S.partnerEmail)writePartnerIndex(S.partnerEmail,luid).catch(function(e){console.warn('[INDEX] partner index write failed:',e);});
 }
 
 function loadPartnerOwnPrefs(partnerUid){
+  // STEP 4: partner follows the owner landlord's entitlements (read fails -> stays hidden)
+  if(S.landlordUidForPartner)try{var fe=fb();fe.getDoc(fe.doc(fe.db,'landlords/'+S.landlordUidForPartner)).then(function(ls){S.partnerOwnerLandlord=ls.exists()?(ls.data()||{}):null;render();}).catch(function(e){S.partnerOwnerLandlord=null;console.warn('[TAX] partner owner lookup failed:',e);});}catch(e){}
   // Load partner's own displayPrefs from her own UID
   try{
     var f=fb();
@@ -1257,7 +1292,7 @@ function addTodo(textArg){
 function toggleTodo(id){
   var t=S.todoItems.find(function(x){return x.id===id;});
   if(!t)return;
-  var uid=S.isTenant?(S.tenantProfile&&S.tenantProfile.landlordUid):S.isPartner?'192dQJClOZShp9wbdDevZUHDR922':S.user.uid;
+  var uid=S.isTenant?(S.tenantProfile&&S.tenantProfile.landlordUid):treeUid();
   if(!uid)return;
   var nowDone=!t.done;
   fsSet('users/'+uid+'/todos/'+id,Object.assign({},t,{done:nowDone}));
@@ -1449,8 +1484,8 @@ function subscribeManagerData(uid,ap){
 
 function subscribeRequests(uid){
   var f=fb(); var db=f.db; var col=f.collection; var snap=f.onSnapshot; var q=f.query;
-  _unsubs.push(snap(q(col(db,'maintenanceRequests')),function(s){
-    S.maintenanceRequests=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});}).filter(function(r){return r.landlordUid===uid;});
+  _unsubs.push(snap(q(col(db,'users/'+uid+'/maintenanceRequests')),function(s){
+    S.maintenanceRequests=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
     render();
   }));
 }
@@ -1458,8 +1493,15 @@ function subscribeRequests(uid){
 function subscribeTenantRequests(email){
   var f=fb(); var db=f.db; var col=f.collection; var snap=f.onSnapshot; var q=f.query;
   var userEmail=email.toLowerCase().trim();
-  if(S._reqUnsub){S._reqUnsub();}
-  S._reqUnsub=snap(q(col(db,'maintenanceRequests')),function(s){
+  S._reqEmail=userEmail;
+  if(S._reqUnsub){S._reqUnsub();S._reqUnsub=null;}
+  var tp0=S.tenantProfile;var luid=tp0&&tp0.landlordUid;
+  S._reqLuid=luid||null;S._reqMaint=!!(tp0&&tp0.canMaintenance);
+  if(!luid){S.myRequests=[];return;} // profile not loaded yet; called again once it is
+  // STEP 5b: read only this landlord's branch. A maintenance worker reads the branch (filtered to assigned properties);
+  // a tenant asks only for their own requests by email.
+  var rq=S._reqMaint?q(col(db,'users/'+luid+'/maintenanceRequests')):q(col(db,'users/'+luid+'/maintenanceRequests'),f.where('tenantEmail','==',userEmail));
+  S._reqUnsub=snap(rq,function(s){
     var all=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
     var tp=S.tenantProfile;
     if(tp&&tp.canMaintenance){
@@ -1481,15 +1523,25 @@ function backfillRent(month,year){
   var promises=paid.map(function(t){return syncTenantReceiptMonth(t,monthName,yr);});
   Promise.all(promises).then(function(){alert('✓ Backfilled '+paid.length+' receipts for '+monthName+' '+yr);closeSheet();});
 }
+// STEP 6: a tenant with no email has no profile, so write a small owner record at tenantProfiles/{pid}
+// (landlordUid only). The rules use it to know whose rent receipts these are.
+function ensureNoEmailOwner(t){
+  if(!t||t.email)return Promise.resolve();
+  var p=pid('noemail_'+t.id);S._noEmailOwner=S._noEmailOwner||{};
+  if(S._noEmailOwner[p])return S._noEmailOwner[p];
+  var f=fb();
+  S._noEmailOwner[p]=f.setDoc(f.doc(f.db,'tenantProfiles/'+p),{landlordUid:treeUid(),noEmail:true},{merge:true}).catch(function(e){delete S._noEmailOwner[p];console.warn('[RULES] no-email owner record failed:',e);});
+  return S._noEmailOwner[p];
+}
 function syncTenantReceipt(t,month,year){
   var key=t.email||('noemail_'+t.id);
   var p=pid(key); var rid=year+'-'+month+'-'+t.id;
-  return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:new Date().toISOString().slice(0,10),status:'Paid'});
+  return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:new Date().toISOString().slice(0,10),status:'Paid'});});
 }
 function syncTenantReceiptMonth(t,month,year){
   var key=t.email||('noemail_'+t.id);
   var p=pid(key); var rid=year+'-'+month+'-'+t.id;
-  return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:year+'-'+String(MONTHS.indexOf(month)+1).padStart(2,'0')+'-01',status:'Paid'});
+  return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:year+'-'+String(MONTHS.indexOf(month)+1).padStart(2,'0')+'-01',status:'Paid'});});
 }
 
 // ── Email ──────────────────────────────────────────────────────────
@@ -1687,32 +1739,34 @@ function doAuth(){
   }
   var email=S.authEmail.trim().toLowerCase();
   if(isSignup){
-    var LANDLORD_UID='192dQJClOZShp9wbdDevZUHDR922';
-    var keyInput=(S.authInviteKey||'').trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+    // STEP 5: find the key by exact get on inviteKeyIndex (works before sign-in, no list), then file the
+    // pending signup under the landlord who made the key.
+    var keyInput=normKey(S.authInviteKey);
     if(!keyInput){
       S.authError='An invite key is required. Contact your landlord.';render();return;
     }
     S.authLoading=true;S.authError='';render();
-    f.getDocs(f.query(f.collection(f.db,'users/'+LANDLORD_UID+'/inviteKeys'))).then(function(snap){
-      var matchKey=null;
-      snap.docs.forEach(function(doc){
-        var k=doc.data();
-        var storedKey=(k.key||'').replace(/-/g,'');
-        if(storedKey===keyInput&&!k.used) matchKey=Object.assign({},k,{id:doc.id});
-      });
-      if(!matchKey){
+    f.getDoc(f.doc(f.db,'inviteKeyIndex/'+keyInput)).then(function(kSnap){
+      var K=kSnap.exists()?(kSnap.data()||{}):null;
+      if(!K||!K.landlordUid||K.used){
         S.authError='Invalid or already used invite key.';S.authLoading=false;render();return;
       }
+      var keyLandlord=K.landlordUid;
       return f.createUserWithEmailAndPassword(f.auth,email,S.authPassword).then(function(cred){
         var uid=cred.user.uid;
-        f.setDoc(f.doc(f.db,'users/'+LANDLORD_UID+'/pendingUsers/'+uid),{
+        return f.setDoc(f.doc(f.db,'users/'+keyLandlord+'/pendingUsers/'+uid),{
           id:uid,uid:uid,email:email,
           name:S.authName||email.split('@')[0],
           phone:S.authPhone||'',
-          keyUsed:matchKey.key,
-          keyId:matchKey.id,
-          keyNote:matchKey.note||'',
+          keyUsed:S.authInviteKey||keyInput,
+          keyNorm:keyInput,
+          keyId:K.keyId||'',
+          keyNote:K.note||'',
+          landlordUid:keyLandlord,
           createdAt:new Date().toISOString()
+        }).catch(function(e){
+          console.warn('[SIGNUP] pending signup write failed:',e);
+          alert('Your account was made, but your landlord could not be notified ('+(e.code||e.message)+'). Please let your landlord know.');
         });
       });
     }).then(function(){
@@ -1857,15 +1911,21 @@ function saveBulletinPost(post){
   if(post.landlordUid===null&&S.tenantProfile&&S.tenantProfile.landlordUid){
     sendPushNotification(S.tenantProfile.landlordUid,false,'📋 New Bulletin Post',(post.authorName||'A tenant')+' posted: "'+post.title+'"','bulletin_new');
   }
-  return f.setDoc(f.doc(f.db,'bulletinPosts/'+post.id),post);
+  var bl=bulletinLandlord();if(!bl)return Promise.reject(new Error('No landlord found for this post'));
+  return f.setDoc(f.doc(f.db,'users/'+bl+'/bulletinPosts/'+post.id),post);
 }
-function delBulletinPost(id){var f=fb();return f.deleteDoc(f.doc(f.db,'bulletinPosts/'+id));}
+// STEP 6: each landlord has their own bulletin board: users/{landlordUid}/bulletinPosts/{id}
+function bulletinLandlord(){return S.isTenant?(S.tenantProfile&&S.tenantProfile.landlordUid):treeUid();}
+function delBulletinPost(id){var bl=bulletinLandlord();if(!bl)return;var f=fb();return f.deleteDoc(f.doc(f.db,'users/'+bl+'/bulletinPosts/'+id));}
 function subscribeBulletin(){
-  var f=fb();
-  _unsubs.push(f.onSnapshot(f.query(f.collection(f.db,'bulletinPosts')),function(s){
+  var f=fb();var bl=bulletinLandlord();
+  if(S._bulUnsub){S._bulUnsub();S._bulUnsub=null;}
+  S._bulLuid=bl||null;
+  if(!bl){S.bulletinPosts=[];return;} // tenant profile not loaded yet; called again once it is
+  S._bulUnsub=f.onSnapshot(f.query(f.collection(f.db,'users/'+bl+'/bulletinPosts')),function(s){
     S.bulletinPosts=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});}).sort(function(a,b){return new Date(b.date)-new Date(a.date);});
     render();
-  }));
+  });
 }
 
 function markMovedOut(id){
@@ -2507,7 +2567,7 @@ function renderSheet(){
   if(newBox&&scrollTop) newBox.scrollTop=scrollTop;
 }
 
-function doSheetAddTenant(){var d=S.sheetData;var isRoleGrant=!!(d._grantUid&&(d.canPropertyManager||d.canMaintenance));if(!d.name||(!isRoleGrant&&!d.unit)){alert(isRoleGrant?'Name required':'Name and unit required');return;}var pendingId=d._pendingId||null;var grantUid=d._grantUid||null;closeSheet();var t=Object.assign({},d,{id:mkid(),rent:Number(d.rent)||0,paid:false,dueDate:new Date().getFullYear()+'-'+String(new Date().getMonth()+2).padStart(2,'0')+'-01'});delete t._pendingId;delete t._grantUid;saveTenant(t);if(grantUid&&(d.canPropertyManager||d.canMaintenance)){var f=fb();f.setDoc(f.doc(f.db,'managerIndex/'+grantUid),{uid:grantUid,landlordUid:S.user.uid,email:(d.email||'').toLowerCase(),name:d.name||d.email,canPropertyManager:!!d.canPropertyManager,canMaintenance:!!d.canMaintenance},{merge:true});f.setDoc(f.doc(f.db,'tenantProfiles/'+pid(d.email)),{uid:grantUid},{merge:true});}if(pendingId)fsDel('users/'+S.user.uid+'/pendingUsers/'+pendingId);}
+function doSheetAddTenant(){var d=S.sheetData;var isRoleGrant=!!(d._grantUid&&(d.canPropertyManager||d.canMaintenance));if(!d.name||(!isRoleGrant&&!d.unit)){alert(isRoleGrant?'Name required':'Name and unit required');return;}var pendingId=d._pendingId||null;var grantUid=d._grantUid||null;closeSheet();var t=Object.assign({},d,{id:mkid(),rent:Number(d.rent)||0,paid:false,dueDate:new Date().getFullYear()+'-'+String(new Date().getMonth()+2).padStart(2,'0')+'-01'});delete t._pendingId;delete t._grantUid;saveTenant(t);if(grantUid&&(d.canPropertyManager||d.canMaintenance)){var f=fb();f.setDoc(f.doc(f.db,'managerIndex/'+grantUid),{uid:grantUid,landlordUid:treeUid(),email:(d.email||'').toLowerCase(),name:d.name||d.email,canPropertyManager:!!d.canPropertyManager,canMaintenance:!!d.canMaintenance},{merge:true});f.setDoc(f.doc(f.db,'tenantProfiles/'+pid(d.email)),{uid:grantUid},{merge:true});}if(pendingId)fsDel('users/'+treeUid()+'/pendingUsers/'+pendingId);}
 function doSheetAddShift(){
   var d=S.sheetData;
   if(!d.workerId){alert('Please select a worker');return;}
@@ -2583,7 +2643,7 @@ function doSubmitRequest(){
     description:S.sheetData.description||'',
     urgency:S.sheetData.urgency||'Low',
     status:'New',
-    tenantEmail:tp.email||S.user.email,
+    tenantEmail:String(tp.email||S.user.email||'').toLowerCase().trim(),
     tenantName:tp.name||'',
     tenantUid:S.user.uid,
     unit:tp.unit||'',
@@ -2595,7 +2655,7 @@ function doSubmitRequest(){
   saveRequest(r).then(function(){
     // Notify landlord of new request
     if(r.landlordUid){
-      sendPushNotification(r.landlordUid,false,'🔧 New Maintenance Request',r.tenantName+': "'+r.title+'" ('+r.urgency+' urgency)','maintenance_new');
+      sendPushNotification(r.landlordUid,false,'🔧 New Maintenance Request',r.tenantName+': "'+r.title+'" ('+r.urgency+' urgency)','maintenance_new',r.landlordUid);
     }
     render();
   }).catch(function(e){alert('Could not submit: '+e.message);});
@@ -2665,6 +2725,19 @@ function _doRender(){
       +'</div></div>'
       
       +'</div></div>';
+    return;
+  }
+
+  // STEP 2: role not yet resolved (landlords/{uid} lookup in flight) — hold on a loading screen
+  // so we never flash the wrong UI before the gate decides.
+  if(S.user && !S.isTenant && !S.isPartner && !S.isLandlord && !S.lockedOut){
+    root.innerHTML='<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#6366f1;font-family:Nunito,sans-serif;font-size:18px;font-weight:700">Loading RellikRentals...</div>';
+    return;
+  }
+
+  // STEP 2: locked-out landlord (active:false) — booted from the app, data preserved
+  if(S.lockedOut){
+    root.innerHTML='<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;text-align:center;padding:0 32px;font-family:Nunito,sans-serif"><div style="font-size:48px;margin-bottom:16px">🔒</div><div style="font-size:22px;font-weight:900;color:#f0eef8;margin-bottom:10px">Account Locked</div><div style="font-size:14px;color:#7c7a90;max-width:340px;line-height:1.5;margin-bottom:28px">This account has been deactivated. Your data is safe and will return if access is restored. Please contact support.</div><button onclick="doSignOut()" style="background:#f8717111;border:1px solid #f8717133;border-radius:12px;padding:12px 28px;color:#f87171;font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Sign Out</button></div>';
     return;
   }
 
@@ -2863,7 +2936,7 @@ function _doRender(){
               +'<div style="font-size:11px;color:#7c7a90;margin-top:6px">'+r.date+'</div></div>'
               +'<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:10px">'+pill(r.urgency,uc)
               +'<select onchange="updateRequestStatus(\''+r.id+'\',this.value)" style="font-size:11px;padding:4px 8px;border-radius:8px;min-width:100px"><option'+(r.status==='New'?' selected':'')+'>New</option><option'+(r.status==='In Progress'?' selected':'')+'>In Progress</option><option'+(r.status==='Done'?' selected':'')+'>Done</option></select>'
-              +'<button onclick="if(confirm(\'Remove this request?\'))fsDel(\'maintenanceRequests/\'+\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:4px 8px;cursor:pointer;color:#f87171;font-size:11px;font-family:Nunito,sans-serif">Remove</button>'
+              +'<button onclick="if(confirm(\'Remove this request?\'))removeRequest(\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:4px 8px;cursor:pointer;color:#f87171;font-size:11px;font-family:Nunito,sans-serif">Remove</button>'
               +'</div></div></div>';
           }).join(''))
         // Assigned Tasks
@@ -3004,9 +3077,13 @@ function _doRender(){
   function badge(n,color){return n>0?'<span style="position:absolute;top:2px;right:10px;background:'+(color||'#f87171')+';color:#fff;font-size:9px;font-weight:800;border-radius:99px;min-width:16px;height:16px;display:flex;align-items:center;justify-content:center;padding:0 4px;line-height:1">'+n+'</span>':'';}
   function badgeLeft(n,color){return n>0?'<span style="position:absolute;top:2px;left:10px;background:'+(color||'#4ade80')+';color:#fff;font-size:9px;font-weight:800;border-radius:99px;min-width:16px;height:16px;display:flex;align-items:center;justify-content:center;padding:0 4px;line-height:1">'+n+'</span>':'';}
 
+  // STEP 4: Tax page locked unless canTax() — send back home
+  if(S.tab==='tax'&&!canTax())S.tab='home';
+
   var nav='<nav class="bottom-nav">'
     +'<div class="nav-row">'
     +(S.isPartner?[{id:'home',l:'Home',i:ICO.home},{id:'tenants',l:'Tenants',i:ICO.users},{id:'maintenance',l:'Requests',i:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg>'}]:[{id:'home',l:'Home',i:ICO.home},{id:'tenants',l:'Tenants',i:ICO.users},{id:'tax',l:'Tax',i:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>'},{id:'maintenance',l:'Requests',i:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z"/></svg>'},{id:'payroll',l:'Payroll',i:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 00-2-2h-4a2 2 0 00-2 2v16"/></svg>'}])
+    .filter(function(tb){return tb.id!=='tax'||canTax();})
     .map(function(tb){
       var b=tb.id==='maintenance'?badge(newRequestCount):'';
       var bl=tb.id==='maintenance'?badgeLeft(doneTodoBadge):'';
@@ -3286,6 +3363,7 @@ function _doRender(){
             +'<button onclick="playTap(\'home\');assignPendingRole(\''+u.id+'\',\'manager\')" style="background:#8b5cf622;border:1px solid #8b5cf633;border-radius:10px;padding:8px;color:#8b5cf6;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">🏢 Manager</button>'
             +'<button onclick="playTap(\'home\');assignPendingRole(\''+u.id+'\',\'maintenance\')" style="background:#f9731622;border:1px solid #f9731633;border-radius:10px;padding:8px;color:#f97316;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">🔧 Maintenance</button>'
             +'<button onclick="playTap(\'home\');assignPendingRole(\''+u.id+'\',\'partner\')" style="background:#fbbf2422;border:1px solid #fbbf2433;border-radius:10px;padding:8px;color:#fbbf24;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">🤝 Partner</button>'
+            +'<button onclick="playTap(\'home\');assignPendingRole(\''+u.id+'\',\'landlord\')" style="grid-column:1/-1;background:#10b98122;border:1px solid #10b98144;border-radius:10px;padding:8px;color:#10b981;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">🔑 Landlord (own account)</button>'
             +'</div></div>';}).join('')
         :'')
         // Unused keys
@@ -3334,7 +3412,7 @@ function _doRender(){
             var statColor=function(s){return s==='Done'?'#4ade80':s==='In Progress'?'#fbbf24':'#6366f1';};
             return '<div class="card" style="margin-top:4px"><div style="font-size:14px;font-weight:700;margin-bottom:12px">🔧 Maintenance Requests</div>'
               +(reqs.length===0?'<div style="text-align:center;color:#7c7a90;font-size:13px;padding:10px 0">No requests from this tenant</div>'
-                :reqs.map(function(r){return '<div style="padding:12px 0;border-bottom:1px solid #2e2c3d"><div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px"><div style="flex:1"><div style="font-size:14px;font-weight:700">'+esc(r.title)+'</div>'+(r.description?'<div style="font-size:12px;color:#7c7a90;margin-top:2px">'+esc(r.description)+'</div>':'')+'<div style="font-size:11px;color:#7c7a90;margin-top:4px">'+r.date+'</div></div><div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:10px">'+pill(r.urgency,urgColor(r.urgency))+'<select onchange="updateRequestStatus(\''+r.id+'\',this.value)" style="font-size:11px;padding:4px 8px;border-radius:8px;min-width:100px"><option'+(r.status==='New'?' selected':'')+'>New</option><option'+(r.status==='In Progress'?' selected':'')+'>In Progress</option><option'+(r.status==='Done'?' selected':'')+'>Done</option></select><button onclick="if(confirm(\'Remove this request?\'))fsDel(\'maintenanceRequests/\'+\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:4px 8px;cursor:pointer;color:#f87171;font-size:11px;font-family:Nunito,sans-serif">Remove</button></div></div></div>';}).join(''))
+                :reqs.map(function(r){return '<div style="padding:12px 0;border-bottom:1px solid #2e2c3d"><div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:6px"><div style="flex:1"><div style="font-size:14px;font-weight:700">'+esc(r.title)+'</div>'+(r.description?'<div style="font-size:12px;color:#7c7a90;margin-top:2px">'+esc(r.description)+'</div>':'')+'<div style="font-size:11px;color:#7c7a90;margin-top:4px">'+r.date+'</div></div><div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px;margin-left:10px">'+pill(r.urgency,urgColor(r.urgency))+'<select onchange="updateRequestStatus(\''+r.id+'\',this.value)" style="font-size:11px;padding:4px 8px;border-radius:8px;min-width:100px"><option'+(r.status==='New'?' selected':'')+'>New</option><option'+(r.status==='In Progress'?' selected':'')+'>In Progress</option><option'+(r.status==='Done'?' selected':'')+'>Done</option></select><button onclick="if(confirm(\'Remove this request?\'))removeRequest(\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:4px 8px;cursor:pointer;color:#f87171;font-size:11px;font-family:Nunito,sans-serif">Remove</button></div></div></div>';}).join(''))
               +'</div>';
           })()
         +'</div>';
@@ -3644,7 +3722,7 @@ function _doRender(){
             +'<div style="display:flex;justify-content:space-between;align-items:center">'
             +'<select onchange="updateRequestStatus(\''+r.id+'\',this.value)" style="font-size:12px;padding:6px 10px;border-radius:10px;flex:1;margin-right:8px"><option'+(r.status==='New'?' selected':'')+'>New</option><option'+(r.status==='In Progress'?' selected':'')+'>In Progress</option><option'+(r.status==='Done'?' selected':'')+'>Done</option></select>'
             +pill(r.status,statColor)
-            +'<button onclick="if(confirm(\'Remove this request?\'))fsDel(\'maintenanceRequests/\'+\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:6px 10px;cursor:pointer;color:#f87171;margin-left:8px">'+ICO.trash+'</button>'
+            +'<button onclick="if(confirm(\'Remove this request?\'))removeRequest(\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:6px 10px;cursor:pointer;color:#f87171;margin-left:8px">'+ICO.trash+'</button>'
             +'</div></div>';
         }).join(''))
       +'</div>';
@@ -4088,48 +4166,84 @@ function skipSplash(){
 }
 
 function initApp(){
-  loadPartnerSettings();
   var f=fb();
   f.onAuthStateChanged(f.auth,function(user){
     var wasLoggedOut=!S.user;
     S.user=user; S.authReady=true;
     if(user){
-      if(user.email.toLowerCase()===LANDLORD_EMAIL.toLowerCase()){
-        if(wasLoggedOut&&!S.splashDone) S._pendingSplash=true;
-        S.isTenant=false; S.isPartner=false; subscribeLandlord(user.uid);
-      }else if(S.partnerEmail&&user.email.toLowerCase()===S.partnerEmail.toLowerCase()){
-        // Partner — never gets animation, loads own prefs
-        S.isTenant=false; S.isPartner=true;
-        subscribeLandlord(S.landlordUidForPartner||'192dQJClOZShp9wbdDevZUHDR922');
-        loadPartnerOwnPrefs(user.uid);
-        return;
-      }else if(!S._partnerSettingsLoaded){
-        // partnerEmail not loaded yet — wait for it before deciding tenant vs partner
-        S._pendingAuthUser=user;
-        S._pendingWasLoggedOut=wasLoggedOut;
-        root.innerHTML='<div style="display:flex;align-items:center;justify-content:center;height:100vh;color:#6366f1;font-family:Nunito,sans-serif;font-size:18px;font-weight:700">Loading...</div>';
-        return;
-      }else{
-        console.warn('[AUTH] Fell to tenant path. partnerEmail:',S.partnerEmail,'userEmail:',user.email,'loaded:',S._partnerSettingsLoaded);
-        if(wasLoggedOut&&!S.splashDone) S._pendingSplash=true;
-        S.isTenant=true;
-        var f2=fb();
-        var tpRef=f2.doc(f2.db,'tenantProfiles/'+pid(user.email.toLowerCase()));
-        f2.setDoc(tpRef,{uid:user.uid},{merge:true}).catch(function(e){console.warn('UID write failed:',e);});
-        var miRef=f2.doc(f2.db,'managerIndex/'+user.uid);
-        f2.getDoc(miRef).then(function(snap){
-          if(snap.exists()){
-            f2.setDoc(miRef,{uid:user.uid},{merge:true}).catch(function(e){console.warn('managerIndex update failed:',e);});
+      // STEP 2: identity gate — landlords/{uid} is the source of truth, replacing the hardcoded-email check.
+      f.getDoc(f.doc(f.db,'landlords/'+user.uid)).then(function(lSnap){
+        if(lSnap.exists()){
+          var L=lSnap.data()||{};
+          if(L.active===false){
+            // Master lock — booted from the app entirely (data preserved, just gated)
+            S.isTenant=false; S.isPartner=false; S.isLandlord=false; S.isOwner=false;
+            S.lockedOut=true;
+            render(); return;
           }
-        }).catch(function(){});
+          // Active landlord — owner:true gets owner powers, otherwise a generic landlord
+          S.lockedOut=false;
+          S.isTenant=false; S.isPartner=false;
+          S.isLandlord=true; S.isOwner=(L.owner===true);
+          S.entitlements=L.entitlements||{};
+          if(wasLoggedOut&&!S.splashDone) S._pendingSplash=true;
+          subscribeLandlord(user.uid);
+          syncLandlordIndexes(user.uid);
+          initNotifications();
+          if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
+          render(); return;
+        }
+        // No landlord doc → partner check (STEP 5: partnerIndex/{email}), then existing worker/tenant routing
+        S.lockedOut=false; S.isLandlord=false; S.isOwner=false;
+        var em=(user.email||'').toLowerCase().trim();
+        var routeAsTenant=function(){
+          console.warn('[AUTH] Fell to tenant path. userEmail:',user.email);
+          if(wasLoggedOut&&!S.splashDone) S._pendingSplash=true;
+          S.isTenant=true; S.isPartner=false;
+          var f2=fb();
+          var tpRef=f2.doc(f2.db,'tenantProfiles/'+pid(em));
+          f2.setDoc(tpRef,{uid:user.uid},{merge:true}).catch(function(e){console.warn('UID write failed:',e);});
+          var miRef=f2.doc(f2.db,'managerIndex/'+user.uid);
+          f2.getDoc(miRef).then(function(snap){
+            if(snap.exists()){
+              f2.setDoc(miRef,{uid:user.uid},{merge:true}).catch(function(e){console.warn('managerIndex update failed:',e);});
+            }
+          }).catch(function(){});
+          subscribeTenantPortal(em);
+          if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
+          initNotifications();
+          render();
+        };
+        if(!em){routeAsTenant();return;}
+        return f.getDoc(f.doc(f.db,'partnerIndex/'+em)).then(function(pSnap){
+          var P=pSnap.exists()?(pSnap.data()||{}):null;
+          if(P&&P.landlordUid&&(P.email||'').toLowerCase()===em){
+            // Partner — never gets animation, loads own prefs
+            S.isTenant=false; S.isPartner=true;
+            S.partnerEmail=em; S.landlordUidForPartner=P.landlordUid;
+            subscribeLandlord(P.landlordUid);
+            loadPartnerOwnPrefs(user.uid);
+            return;
+          }
+          routeAsTenant();
+        },function(e){
+          console.warn('[AUTH] partner lookup failed — routing as tenant:',e);
+          routeAsTenant();
+        });
+      }).catch(function(e){
+        // Lookup failed (offline/rules) — fail safe to tenant routing, never silently grant landlord
+        console.warn('[AUTH] landlord lookup failed — routing as tenant:',e);
+        S.lockedOut=false; S.isLandlord=false; S.isOwner=false; S.isPartner=false;
+        S.isTenant=true;
         subscribeTenantPortal(user.email.toLowerCase());
-        if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
-      }
-      initNotifications();
+        initNotifications();
+        render();
+      });
     }else{
       S.isTenant=false; S.tenantProfile=null;
+      S.isLandlord=false; S.isOwner=false; S.lockedOut=false;
+      render();
     }
-    render();
   });
 }
 
@@ -4178,11 +4292,15 @@ function getFCMToken(reg,messaging){
   }).catch(function(e){console.log('FCM error:',e.message);});
 }
 
-function sendPushNotification(toUid, isTenantTarget, title, body, tag){
+function sendPushNotification(toUid, isTenantTarget, title, body, tag, landlordUid){
   // Write notification request to Firestore — Cloudflare Worker picks it up
+  // STEP 5b: queue lives in the landlord's own branch: users/{landlordUid}/notificationQueue/{id}
   var f=fb();
   var notifId=mkid();
-  f.setDoc(f.doc(f.db,'notificationQueue/'+notifId),{
+  var luid=landlordUid||(!isTenantTarget?toUid:(S.isTenant?(S.tenantProfile&&S.tenantProfile.landlordUid):treeUid()));
+  if(!luid){console.warn('[NOTIFY] no landlord for notification, not queued');return;}
+  f.setDoc(f.doc(f.db,'users/'+luid+'/notificationQueue/'+notifId),{
+    landlordUid:luid,
     toUid:toUid,
     isTenant:isTenantTarget,
     title:title,

@@ -173,13 +173,41 @@ function standardRent(t){var ur=unitRentFor(t);return ur!=null?ur:(Number(t&&t.r
 function monthOverride(t){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,monthKey())){var v=Number(o[monthKey()]);if(!isNaN(v))return v;}return null;}
 function effectiveRent(t){var mo=monthOverride(t);return mo!=null?mo:standardRent(t);}
 // PER-MONTH PAID: each tenant keeps paidMonths {'YYYY-MM':true/false}. The current month still uses t.paid
-// (the tenant portal, the monthly reset and the Claude connector read it). Any other month with no entry
-// counts as paid when that month's rent receipt exists, so past history shows correctly.
+// (the tenant portal, the monthly reset and the Claude connector read it). Other months go by the mark;
+// until a month's mark is saved, an existing receipt for it counts as paid (see backfillPaidMarks).
 function mkeyOf(y,m){return y+'-'+String(m+1).padStart(2,'0');}
 function viewMKey(){return mkeyOf(S.viewYear,S.viewMonth);}
 function mkeyLabel(key){return MONTHS[Number(key.slice(5,7))-1]+' '+key.slice(0,4);}
 function rentForMonth(t,key){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,key)){var v=Number(o[key]);if(!isNaN(v))return v;}return standardRent(t);}
 function hasReceiptFor(t,key){if(!t)return false;var rid=key.slice(0,4)+'-'+MONTHS[Number(key.slice(5,7))-1]+'-'+t.id;return (S.ytdRentReceipts||[]).some(function(r){return r.id===rid;});}
+// PER-MONTH PAID: the paid mark is the record; a receipt is only the proof. Copy each existing receipt into a
+// mark once (never over a mark that is already there), so deleting old receipts later never flips a month back.
+function backfillPaidMarks(){
+  if(S.isTenant||!S.user||!(S.isLandlord||S.isPartner))return;
+  var f=fb(); if(!f||!f.setDoc)return;
+  S._markSent=S._markSent||{};
+  var byT={};
+  S.tenants.concat(S.formerTenants||[]).forEach(function(t){
+    var suf='-'+t.id; var pm=t.paidMonths||{};
+    (S.ytdRentReceipts||[]).forEach(function(r){
+      if(!r.id||r.id.length<=suf.length||r.id.slice(-suf.length)!==suf)return;
+      var parts=r.id.slice(0,-suf.length).split('-');
+      if(parts.length!==2||!/^[0-9]{4}$/.test(parts[0]))return;
+      var mi=MONTHS.indexOf(parts[1]); if(mi<0)return;
+      var key=parts[0]+'-'+String(mi+1).padStart(2,'0');
+      if(Object.prototype.hasOwnProperty.call(pm,key)||S._markSent[t.id+'|'+key])return;
+      S._markSent[t.id+'|'+key]=1;
+      (byT[t.id]=byT[t.id]||{})[key]=true;
+    });
+  });
+  Object.keys(byT).forEach(function(id){
+    console.log('[PAID MARKS] saving marks from receipts',id,Object.keys(byT[id]).join(','));
+    f.setDoc(f.doc(f.db,'users/'+treeUid()+'/tenants/'+id),{paidMonths:byT[id]},{merge:true}).catch(function(e){
+      console.warn('[PAID MARKS] could not save',id,e);Object.keys(byT[id]).forEach(function(k){delete S._markSent[id+'|'+k];});
+    });
+  });
+}
+function scheduleBackfillPaidMarks(){if(S._markTimer)clearTimeout(S._markTimer);S._markTimer=setTimeout(backfillPaidMarks,1500);}
 function isPaidFor(t,key){if(!t)return false;if(!key||key===monthKey())return !!t.paid;var pm=t.paidMonths;if(pm&&Object.prototype.hasOwnProperty.call(pm,key))return !!pm[key];return hasReceiptFor(t,key);}
 function unitLifetimeIncome(unitId){
   if(!unitId||!S.ytdRentReceipts)return 0;
@@ -278,6 +306,7 @@ function subscribeLandlord(uid){
       _unsubs.push(snap(f2.query(f2.collection(f2.db,'tenantReceipts/'+p+'/receipts')),function(s){
         var incoming=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
         S.ytdRentReceipts=S.ytdRentReceipts.filter(function(r){return r.tenantEmail!==key;}).concat(incoming);
+        scheduleBackfillPaidMarks();
         render();
       }));
       });
@@ -731,7 +760,7 @@ function autoResetPaidStatus(uid){
     if(S.tenants&&S.tenants.length>0){
       S.tenants.forEach(function(t){
         if(t.paid){
-          fsSet('users/'+uid+'/tenants/'+t.id,Object.assign({},t,{paid:false}));
+          var _f=fb();_f.setDoc(_f.doc(_f.db,'users/'+uid+'/tenants/'+t.id),{paid:false},{merge:true}); // PER-MONTH PAID: change only paid, keep paidMonths
         }
       });
     }

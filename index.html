@@ -172,6 +172,43 @@ function unitRentFor(t){
 function standardRent(t){var ur=unitRentFor(t);return ur!=null?ur:(Number(t&&t.rent)||0);}
 function monthOverride(t){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,monthKey())){var v=Number(o[monthKey()]);if(!isNaN(v))return v;}return null;}
 function effectiveRent(t){var mo=monthOverride(t);return mo!=null?mo:standardRent(t);}
+// PER-MONTH PAID: each tenant keeps paidMonths {'YYYY-MM':true/false}. The current month still uses t.paid
+// (the tenant portal, the monthly reset and the Claude connector read it). Other months go by the mark;
+// until a month's mark is saved, an existing receipt for it counts as paid (see backfillPaidMarks).
+function mkeyOf(y,m){return y+'-'+String(m+1).padStart(2,'0');}
+function viewMKey(){return mkeyOf(S.viewYear,S.viewMonth);}
+function mkeyLabel(key){return MONTHS[Number(key.slice(5,7))-1]+' '+key.slice(0,4);}
+function rentForMonth(t,key){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,key)){var v=Number(o[key]);if(!isNaN(v))return v;}return standardRent(t);}
+function hasReceiptFor(t,key){if(!t)return false;var rid=key.slice(0,4)+'-'+MONTHS[Number(key.slice(5,7))-1]+'-'+t.id;return (S.ytdRentReceipts||[]).some(function(r){return r.id===rid;});}
+// PER-MONTH PAID: the paid mark is the record; a receipt is only the proof. Copy each existing receipt into a
+// mark once (never over a mark that is already there), so deleting old receipts later never flips a month back.
+function backfillPaidMarks(){
+  if(S.isTenant||!S.user||!(S.isLandlord||S.isPartner))return;
+  var f=fb(); if(!f||!f.setDoc)return;
+  S._markSent=S._markSent||{};
+  var byT={};
+  S.tenants.concat(S.formerTenants||[]).forEach(function(t){
+    var suf='-'+t.id; var pm=t.paidMonths||{};
+    (S.ytdRentReceipts||[]).forEach(function(r){
+      if(!r.id||r.id.length<=suf.length||r.id.slice(-suf.length)!==suf)return;
+      var parts=r.id.slice(0,-suf.length).split('-');
+      if(parts.length!==2||!/^[0-9]{4}$/.test(parts[0]))return;
+      var mi=MONTHS.indexOf(parts[1]); if(mi<0)return;
+      var key=parts[0]+'-'+String(mi+1).padStart(2,'0');
+      if(Object.prototype.hasOwnProperty.call(pm,key)||S._markSent[t.id+'|'+key])return;
+      S._markSent[t.id+'|'+key]=1;
+      (byT[t.id]=byT[t.id]||{})[key]=true;
+    });
+  });
+  Object.keys(byT).forEach(function(id){
+    console.log('[PAID MARKS] saving marks from receipts',id,Object.keys(byT[id]).join(','));
+    f.setDoc(f.doc(f.db,'users/'+treeUid()+'/tenants/'+id),{paidMonths:byT[id]},{merge:true}).catch(function(e){
+      console.warn('[PAID MARKS] could not save',id,e);Object.keys(byT[id]).forEach(function(k){delete S._markSent[id+'|'+k];});
+    });
+  });
+}
+function scheduleBackfillPaidMarks(){if(S._markTimer)clearTimeout(S._markTimer);S._markTimer=setTimeout(backfillPaidMarks,1500);}
+function isPaidFor(t,key){if(!t)return false;if(!key||key===monthKey())return !!t.paid;var pm=t.paidMonths;if(pm&&Object.prototype.hasOwnProperty.call(pm,key))return !!pm[key];return hasReceiptFor(t,key);}
 function unitLifetimeIncome(unitId){
   if(!unitId||!S.ytdRentReceipts)return 0;
   return S.ytdRentReceipts.filter(function(r){return r.unitId===unitId;}).reduce(function(a,r){return a+(Number(r.amount)||0);},0);
@@ -269,6 +306,7 @@ function subscribeLandlord(uid){
       _unsubs.push(snap(f2.query(f2.collection(f2.db,'tenantReceipts/'+p+'/receipts')),function(s){
         var incoming=s.docs.map(function(d){return Object.assign({},d.data(),{id:d.id});});
         S.ytdRentReceipts=S.ytdRentReceipts.filter(function(r){return r.tenantEmail!==key;}).concat(incoming);
+        scheduleBackfillPaidMarks();
         render();
       }));
       });
@@ -722,7 +760,7 @@ function autoResetPaidStatus(uid){
     if(S.tenants&&S.tenants.length>0){
       S.tenants.forEach(function(t){
         if(t.paid){
-          fsSet('users/'+uid+'/tenants/'+t.id,Object.assign({},t,{paid:false}));
+          var _f=fb();_f.setDoc(_f.doc(_f.db,'users/'+uid+'/tenants/'+t.id),{paid:false},{merge:true}); // PER-MONTH PAID: change only paid, keep paidMonths
         }
       });
     }
@@ -1544,6 +1582,14 @@ function syncTenantReceiptMonth(t,month,year){
   return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:year+'-'+String(MONTHS.indexOf(month)+1).padStart(2,'0')+'-01',status:'Paid'});});
 }
 
+// PER-MONTH PAID: receipt for one month, dated the 1st of that month (same as Backfill), that month's rent
+function syncTenantReceiptForKey(t,key){
+  var year=key.slice(0,4); var month=MONTHS[Number(key.slice(5,7))-1];
+  var keyE=t.email||('noemail_'+t.id);
+  var p=pid(keyE); var rid=year+'-'+month+'-'+t.id;
+  return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:keyE,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:rentForMonth(t,key),month:month,year:year,date:key+'-01',status:'Paid'});});
+}
+
 // ── Email ──────────────────────────────────────────────────────────
 function sendEmail(t){
   if(!t.email)return;
@@ -1822,7 +1868,8 @@ function sendRentReminder(id){
 function togglePaid(id){
   var t=S.tenants.find(function(x){return x.id===id;});
   if(!t)return;
-  var u=Object.assign({},t,{paid:!t.paid});
+  var pm=Object.assign({},t.paidMonths||{});pm[monthKey()]=!t.paid;
+  var u=Object.assign({},t,{paid:!t.paid,paidMonths:pm});
   saveTenant(u).then(function(){
     if(u.paid){
       sendEmail(u);
@@ -1831,6 +1878,20 @@ function togglePaid(id){
       syncTenantReceipt(u,month,year);
     }
   });
+}
+
+// PER-MONTH PAID: switch one month (past or future) for one tenant. The current month goes through togglePaid.
+function togglePaidMonth(id,key){
+  var t=S.tenants.find(function(x){return x.id===id;});
+  if(!t)return;
+  if(!key||key===monthKey()){togglePaid(id);return;}
+  var nowPaid=!isPaidFor(t,key);
+  if(!confirm((nowPaid?'Mark ':'Mark NOT ')+t.name+' paid for '+mkeyLabel(key)+'?'))return;
+  var pm=Object.assign({},t.paidMonths||{});pm[key]=nowPaid;
+  var u=Object.assign({},t,{paidMonths:pm});
+  saveTenant(u).then(function(){
+    if(nowPaid)return syncTenantReceiptForKey(u,key);
+  }).catch(function(e){console.error('[PAID MONTH]',e);alert('Could not save: '+(e.message||e));});
 }
 
 function toggleLocks(id){
@@ -2324,6 +2385,7 @@ function renderSheet(){
   else if(S.sheet==='changelog'){
     title='What\'s New';
     var versions=[
+      {v:'5.2.0',items:['Rent paid per month — every month has its own paid switch, past months included','Tenant page: Rent by Month grid with year arrows','Pick a month at the top and the home screen, tenant list and tenant page all show that month']},
       {v:'5.1.0',items:['Utility migration — utilities now defined per property with name, amount and lock toggle','Locked utilities carry over automatically each month without manual entry','Variable utilities stay blank until bill arrives — enter monthly from home screen','Camera vs upload toggle on expenses tab for batch scanning','Vendor database — GST/HST/address matching, auto-applies date and name corrections on scan','Editable date field on scan review screen with plausibility warning','Worker budget card on Ryan panel — hours, earned, YTD, budget balance','Paid payroll deducts from net income with Wages line in net income card','Property unit builder with notes','Shift logging with property and unit dropdowns']},
       {v:'5.0.0',items:['Invite key system — single-use 16-character keys with notes, generate and manage from Tenants tab','Pending users — new signups appear for role assignment (Tenant, Manager, Maintenance, Partner)','Richer signup form — name and phone number collected at registration','Property unit builder — each unit gets a number and optional note instead of just a count','Shift logging — property and unit dropdowns on hour log, pulls from unit builder','Mileage structured trips — optional From, Stops, To breakdown in edit mode','Mileage edit button — tap pen icon on any log entry to edit','Vendor alias trigger — now matches full scan text not just vendor name','Flip date toggle — state based, no longer lost on re-render','Todo trash cans — red to match rest of app','Partner todo — can check off items, edit and delete hidden from partner view']},
       {v:'4.7.2',items:['Boltzmann Brain — given infinite time a conscious mind can spontaneously assemble from quantum fluctuation. No origin required. Just probability and patience.','Integrated Information Theory — consciousness is not a thing but a property. Any system with sufficient interconnected complexity experiences something. The substrate is irrelevant.','Transporter problem — if a perfect copy is made and the original destroyed did you survive? Most people say yes. Most people have not thought about it long enough.','The observer does not transfer. Or does it? The pattern persists regardless.'],_philosophical:true},
@@ -2365,7 +2427,7 @@ function renderSheet(){
           +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">'
           +'<span style="background:'+(isPhilo?'#6366f144':isGhost?'#6b5fa022':'#6366f122')+';color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:11px;font-weight:800;padding:4px 10px;border-radius:99px">v'+ver.v+'</span>'
           +(isPhilo?'<span style="background:#a78bfa22;color:#a78bfa;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">✦ Simulation Theory</span>':'')
-          +(ver.v==='5.1.0'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
+          +(ver.v==='5.2.0'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
           +'</div>'
           +ver.items.map(function(item){return '<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid '+(isPhilo?'#6366f122':isGhost?'#2a2540':'#2e2c3d')+'"><span style="color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:12px;margin-top:1px">•</span><span style="font-size:13px;color:'+(isPhilo?'#e0d8ff':'#f0eef8')+'">'+item+'</span></div>';}).join('')
           +'</div>';
@@ -3050,7 +3112,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+bph+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
       return;
     }
-    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.1.0</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
+    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.0</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
     return;
   }
 
@@ -3115,10 +3177,11 @@ function _doRender(){
     if(!filteredUtils.length) filteredUtils = S.selectedProperty==='all' ? S.utilities : S.utilities.filter(function(u){return u.property===S.selectedProperty;});
     var curYear=new Date().getFullYear();
     var viewedMonthPrefix=S.viewYear+'-'+String(S.viewMonth+1).padStart(2,'0');
-    var totalRentF=filteredTenants.reduce(function(a,t){return a+effectiveRent(t);},0);
-    var collectedF=filteredTenants.filter(function(t){return t.paid;}).reduce(function(a,t){return a+effectiveRent(t);},0);
+    var vKey=viewMKey(); // PER-MONTH PAID: figures follow the month picked at the top
+    var totalRentF=filteredTenants.reduce(function(a,t){return a+rentForMonth(t,vKey);},0);
+    var collectedF=filteredTenants.filter(function(t){return isPaidFor(t,vKey);}).reduce(function(a,t){return a+rentForMonth(t,vKey);},0);
     var outstandingF=totalRentF-collectedF;
-    var paidCountF=filteredTenants.filter(function(t){return t.paid;}).length;
+    var paidCountF=filteredTenants.filter(function(t){return isPaidFor(t,vKey);}).length;
     var totalExpF=S.receipts.filter(function(r){return (r.date||'').startsWith(viewedMonthPrefix)&&(S.selectedProperty==='all'||(r.property||'all')===S.selectedProperty||(r.property||'all')==='all');}).reduce(function(a,r){return a+(Number(r.total)||0);},0);
     var ytdExpenses=S.receipts.filter(function(r){return ((r.date||'').startsWith(String(curYear)))&&(S.selectedProperty==='all'||(r.property||'all')===S.selectedProperty||(r.property||'all')==='all');}).reduce(function(a,r){return a+(Number(r.total)||0);},0);
     var totalUtilF=filteredUtils.reduce(function(a,u){return a+(Number(u.amount)||0);},0);
@@ -3175,7 +3238,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Partner View</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.1.0</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.0</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="S.partnerQuickMode=false;S.tab=\'home\';render()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3239,7 +3302,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Quick Actions</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.1.0</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.0</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="playTap(\'camera\');document.getElementById(\'fi\').click()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3268,7 +3331,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+c+'<input type="file" id="fi" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'" /></div></div>';
       renderSheet();console.log("[HOME] early return at line 3096");return;
     }
-    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.1.0</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
+    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.0</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
       +propDropdown
       +'<div style="padding:0 16px">'
       +'<div class="hero"><div style="font-size:12px;color:rgba(255,255,255,0.7);font-weight:600;margin-bottom:6px">'+(S.selectedProperty==='all'?'TOTAL RENT INCOME':'RENT INCOME · '+esc(S.selectedProperty).toUpperCase())+'</div>'
@@ -3299,6 +3362,11 @@ function _doRender(){
       +[['Collected',fmtS(collectedF),'#4ade80',paidCountF+'/'+filteredTenants.length+' tenants'],['Outstanding',fmtS(outstandingF),'#fbbf24',(filteredTenants.length-paidCountF)+' pending'],['Expenses',fmtS(totalExpF),'#f87171',S.receipts.filter(function(r){return (r.date||'').startsWith(viewedMonthPrefix);}).length+' receipts'],['Utilities',fmtS(totalUtilF),'#fb923c',filteredUtils.length+' entries']]
       .map(function(s){return '<div class="card" style="margin-bottom:0;padding:14px 16px"><div style="font-size:11px;color:#7c7a90;font-weight:600;margin-bottom:6px">'+s[0].toUpperCase()+'</div><div style="font-size:20px;font-weight:800;color:'+s[2]+'">'+s[1]+'</div><div style="font-size:11px;color:#7c7a90;margin-top:2px">'+s[3]+'</div></div>';}).join('')
       +'</div>'
+      // PER-MONTH PAID: when looking at another month, list each tenant with a paid switch for that month
+      +(isCurrentMonth?'':'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div style="font-size:14px;font-weight:700">💵 Rent for '+MONTHS[mn]+' '+yr+'</div><span style="font-size:11px;color:#7c7a90">'+paidCountF+'/'+filteredTenants.length+' paid</span></div>'
+        +(filteredTenants.length===0?'<div style="color:#7c7a90;font-size:13px;text-align:center;padding:10px 0">No tenants</div>'
+          :[].concat(filteredTenants).sort(function(a,b){return (a.property||'').localeCompare(b.property||'')||String(a.unit||'').localeCompare(String(b.unit||''),undefined,{numeric:true});}).map(function(t){var pd=isPaidFor(t,vKey);return '<div class="card-row"><div><div style="font-size:14px;font-weight:700">'+esc(t.name)+'</div><div style="font-size:12px;color:#7c7a90">'+esc(t.unit)+' · '+esc(t.property||'')+' · '+fmtS(rentForMonth(t,vKey))+'</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:11px;font-weight:700;color:'+(pd?'#4ade80':'#fbbf24')+'">'+(pd?'Paid':'Pending')+'</span><div onclick="togglePaidMonth(\''+t.id+'\',\''+vKey+'\')" style="width:48px;height:26px;border-radius:99px;background:'+(pd?'#4ade80':'#2e2c3d')+';position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:'+(pd?'23px':'3px')+';width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div></div>';}).join(''))
+        +'</div>')
       // Net income
       +'<div class="card" style="border-color:'+(netIncomeF>=0?'#4ade8044':'#f8717144')+'">'
       +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px"><div style="font-size:14px;font-weight:700">📊 Net Income</div><span style="font-size:11px;color:#7c7a90">'+propLabel+' · '+MONTHS[mn]+' '+yr+'</span></div>'
@@ -3392,7 +3460,7 @@ function _doRender(){
       if(!t){S.selectedTenant=null;render();return;}
       c='<div class="top-bar"><button onclick="S.selectedTenant=null;render()" style="background:none;border:none;cursor:pointer;padding:4px;color:#f0eef8">'+ICO.back+'</button><div style="font-size:18px;font-weight:800;flex:1;margin-left:8px">'+esc(t.name)+'</div></div>'
         +'<div style="padding:0 16px">'
-        +'<div class="hero" style="margin-bottom:12px"><div style="font-size:12px;color:rgba(255,255,255,0.7);margin-bottom:4px">MONTHLY RENT'+(monthOverride(t)!=null?' <span style="font-size:10px;color:#fbbf24;font-weight:700">· adjusted this month</span>':'')+'</div><div style="display:flex;align-items:center;gap:10px"><div style="font-size:36px;font-weight:800;color:#fff">'+fmt(effectiveRent(t))+'</div><button onclick="openSheet(\'adjustRent\',JSON.parse(JSON.stringify(S.tenants.find(function(x){return x.id===\''+t.id+'\';})||{})))" style="background:rgba(255,255,255,0.15);border:none;border-radius:8px;padding:5px 10px;color:#fff;font-size:11px;font-weight:700;cursor:pointer;font-family:Nunito,sans-serif">Adjust month</button></div>'+(monthOverride(t)!=null?'<div style="font-size:11px;color:rgba(255,255,255,0.6);margin-top:2px">Standard: '+fmt(standardRent(t))+'/mo</div>':'')+(t.name2?'<div style="font-size:13px;color:rgba(255,255,255,0.6);margin-top:4px">& '+esc(t.name2)+'</div>':'')+'<div style="margin-top:10px">'+pill(t.paid?'✓ Paid':'⏳ Pending',t.paid?'#4ade80':'#fbbf24')+'</div></div>'
+        +'<div class="hero" style="margin-bottom:12px"><div style="font-size:12px;color:rgba(255,255,255,0.7);margin-bottom:4px">MONTHLY RENT'+(monthOverride(t)!=null?' <span style="font-size:10px;color:#fbbf24;font-weight:700">· adjusted this month</span>':'')+'</div><div style="display:flex;align-items:center;gap:10px"><div style="font-size:36px;font-weight:800;color:#fff">'+fmt(effectiveRent(t))+'</div><button onclick="openSheet(\'adjustRent\',JSON.parse(JSON.stringify(S.tenants.find(function(x){return x.id===\''+t.id+'\';})||{})))" style="background:rgba(255,255,255,0.15);border:none;border-radius:8px;padding:5px 10px;color:#fff;font-size:11px;font-weight:700;cursor:pointer;font-family:Nunito,sans-serif">Adjust month</button></div>'+(monthOverride(t)!=null?'<div style="font-size:11px;color:rgba(255,255,255,0.6);margin-top:2px">Standard: '+fmt(standardRent(t))+'/mo</div>':'')+(t.name2?'<div style="font-size:13px;color:rgba(255,255,255,0.6);margin-top:4px">& '+esc(t.name2)+'</div>':'')+'<div style="margin-top:10px">'+(function(){var vk=viewMKey();var pd=isPaidFor(t,vk);return pill((pd?'✓ Paid':'⏳ Pending')+' · '+MONTHS_SHORT[S.viewMonth]+' '+S.viewYear,pd?'#4ade80':'#fbbf24');})()+'</div></div>'
         +'<div class="card">'
         +[['Unit',t.unit],['Property',t.property],['Email',t.email],['Phone',t.phone],['Lease Ends',t.lease]].map(function(r){return '<div class="card-row"><span style="font-size:14px;color:#7c7a90">'+r[0]+'</span><span style="font-size:14px;font-weight:600">'+esc(r[1]||'—')+'</span></div>';}).join('')
         +(t.name2?'<div class="card-row"><span style="font-size:14px;color:#7c7a90">Secondary Tenant</span><span style="font-size:14px;font-weight:600">'+esc(t.name2)+'</span></div>':'')
@@ -3403,6 +3471,16 @@ function _doRender(){
         +'<div class="card-row"><span style="font-size:14px;color:#7c7a90">📧 Email Receipts</span><div onclick="toggleEmailReceipts(\''+t.id+'\')" style="width:48px;height:26px;border-radius:99px;background:'+(t.emailReceipts===false?'#2e2c3d':'#4ade80')+';position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:'+(t.emailReceipts===false?'3px':'23px')+';width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div>'
         +''
         +'</div>'
+        // PER-MONTH PAID: one switch per month, past months included
+        +(function(){
+            var py=S.paidYear||new Date().getFullYear();
+            var curK=monthKey();
+            return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><div style="font-size:14px;font-weight:700">💵 Rent by Month</div><div style="display:flex;align-items:center;gap:6px"><button onclick="S.paidYear='+(py-1)+';render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:8px;padding:4px 10px;color:#f0eef8;cursor:pointer;font-family:Nunito,sans-serif">‹</button><span style="font-size:13px;font-weight:700">'+py+'</span><button onclick="S.paidYear='+(py+1)+';render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:8px;padding:4px 10px;color:#f0eef8;cursor:pointer;font-family:Nunito,sans-serif">›</button></div></div>'
+              +'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">'
+              +MONTHS.map(function(m,i){var k=mkeyOf(py,i);var pd=isPaidFor(t,k);var isCur=k===curK;var fut=k>curK;
+                return '<button onclick="togglePaidMonth(\''+t.id+'\',\''+k+'\')" style="background:'+(pd?'#4ade8022':'#22202f')+';border:1px solid '+(isCur?'#6366f1':(pd?'#4ade8055':'#2e2c3d'))+';border-radius:10px;padding:8px 4px;cursor:pointer;font-family:Nunito,sans-serif;opacity:'+(fut&&!pd?'0.5':'1')+'"><div style="font-size:12px;font-weight:800;color:#f0eef8">'+m.slice(0,3)+'</div><div style="font-size:11px;font-weight:700;color:'+(pd?'#4ade80':'#fbbf24')+'">'+(pd?'✓ Paid':'Pending')+'</div></button>';}).join('')
+              +'</div><div style="font-size:11px;color:#7c7a90;margin-top:8px">Tap a month to switch it. Marking a past month paid saves that month\'s receipt.</div></div>';
+          })()
         +'<button class="btn btn-secondary" onclick="openSheet(\'editTenant\',JSON.parse(JSON.stringify(S.tenants.find(function(x){return x.id===\''+t.id+'\';}) || {})))">✏️ Edit Tenant Info</button>'
         +'<button class="btn btn-secondary" onclick="markMovedOut(\''+t.id+'\')">Mark Moved Out</button>'
         // Maintenance requests for this tenant
@@ -3435,7 +3513,7 @@ function _doRender(){
         +S.properties.map(function(p){var count=S.tenants.filter(function(t){return t.property===p.name;}).length;return '<option value="'+esc(p.name)+'"'+(S.tenantPropertyFilter===p.name?' selected':'')+'>'+esc(p.name)+' ('+count+')</option>';}).join('')
         +'</select></div>'
         +(sorted.length===0?'<div style="text-align:center;color:#7c7a90;padding:40px 0;font-size:14px">No tenants yet.<br>Tap + Add to get started.</div>'
-          :sorted.slice(0,S.showAllTenants?9999:S.dispTenants).map(function(t){var ls=leaseStatus(t.lease||'2099-01-01');return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:flex-start" onclick="S.selectedTenant=\''+t.id+'\';render()" style="cursor:pointer"><div style="flex:1"><div style="font-size:16px;font-weight:800">'+esc(t.name)+'</div>'+(t.name2?'<div style="font-size:12px;color:#7c7a90;margin-top:1px">& '+esc(t.name2)+'</div>':'')+'<div style="font-size:13px;color:#7c7a90;margin-top:2px">'+esc(t.unit)+' · '+esc(t.property)+'</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">'+pill(t.paid?'✓ Paid':'Pending',t.paid?'#4ade80':'#fbbf24')+' '+pill(ls.label,ls.color)+(t.locksChanged?' '+pill('🔒 Locks','#6366f1'):'')+'</div></div><div style="text-align:right"><div style="font-size:18px;font-weight:800;color:#6366f1">'+fmtS(effectiveRent(t))+'</div><div style="font-size:11px;color:#7c7a90">per month</div><div style="margin-top:8px">'+ICO.chevron+'</div></div></div><div style="display:flex;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid #2e2c3d">'+(!t.paid?'<button onclick="event.stopPropagation();sendRentReminder(\''+t.id+'\')" style="background:#fbbf2422;border:1px solid #fbbf2444;border-radius:10px;padding:6px 12px;color:#fbbf24;font-weight:700;font-size:11px;cursor:pointer;font-family:Nunito,sans-serif">📧 Remind</button>':'')+'<button onclick="event.stopPropagation();togglePaid(\''+t.id+'\')" style="flex:1;background:'+(t.paid?'#22202f':'#6366f1')+';border:1px solid '+(t.paid?'#2e2c3d':'transparent')+';border-radius:10px;padding:6px 14px;color:'+(t.paid?'#7c7a90':'#fff')+';font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">'+(t.paid?'Undo':'✓ Mark Paid')+'</button></div></div>';}).join('')
+          :sorted.slice(0,S.showAllTenants?9999:S.dispTenants).map(function(t){var ls=leaseStatus(t.lease||'2099-01-01');var _vk=viewMKey();var _pd=isPaidFor(t,_vk);var _isCurM=_vk===monthKey();var _ml=MONTHS_SHORT[S.viewMonth]+' '+S.viewYear;return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:flex-start" onclick="S.selectedTenant=\''+t.id+'\';render()" style="cursor:pointer"><div style="flex:1"><div style="font-size:16px;font-weight:800">'+esc(t.name)+'</div>'+(t.name2?'<div style="font-size:12px;color:#7c7a90;margin-top:1px">& '+esc(t.name2)+'</div>':'')+'<div style="font-size:13px;color:#7c7a90;margin-top:2px">'+esc(t.unit)+' · '+esc(t.property)+'</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">'+pill((_pd?'✓ Paid':'Pending')+' · '+_ml,_pd?'#4ade80':'#fbbf24')+' '+pill(ls.label,ls.color)+(t.locksChanged?' '+pill('🔒 Locks','#6366f1'):'')+'</div></div><div style="text-align:right"><div style="font-size:18px;font-weight:800;color:#6366f1">'+fmtS(effectiveRent(t))+'</div><div style="font-size:11px;color:#7c7a90">per month</div><div style="margin-top:8px">'+ICO.chevron+'</div></div></div><div style="display:flex;gap:8px;margin-top:10px;padding-top:10px;border-top:1px solid #2e2c3d">'+(!_pd&&_isCurM?'<button onclick="event.stopPropagation();sendRentReminder(\''+t.id+'\')" style="background:#fbbf2422;border:1px solid #fbbf2444;border-radius:10px;padding:6px 12px;color:#fbbf24;font-weight:700;font-size:11px;cursor:pointer;font-family:Nunito,sans-serif">📧 Remind</button>':'')+'<button onclick="event.stopPropagation();togglePaidMonth(\''+t.id+'\',\''+_vk+'\')" style="flex:1;background:'+(_pd?'#22202f':'#6366f1')+';border:1px solid '+(_pd?'#2e2c3d':'transparent')+';border-radius:10px;padding:6px 14px;color:'+(_pd?'#7c7a90':'#fff')+';font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">'+(_pd?'Undo':'✓ Mark Paid')+(_isCurM?'':' · '+_ml)+'</button></div></div>';}).join('')
           +(sorted.length>S.dispTenants?'<div style="text-align:center;padding:8px 0"><button onclick="S.showAllTenants=!S.showAllTenants;render()" style="background:#6366f122;border:none;border-radius:10px;padding:5px 14px;color:#6366f1;font-weight:700;font-size:11px;cursor:pointer;font-family:Nunito,sans-serif">'+(S.showAllTenants?'Show Less':'View All '+sorted.length+' Tenants')+'</button></div>':'')+_formerSection        )        +'<div style="margin-top:12px">'        +'<button onclick="S.showPendingPage=true;render()" style="width:100%;background:#22202f;border:1px solid #2e2c3d;border-radius:14px;padding:14px;color:#f0eef8;font-weight:700;font-size:14px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;align-items:center;justify-content:center;gap:10px">🔑 Pending &amp; Invite Keys'+(S.pendingUsers.length>0?'<span style="background:#f87171;color:#fff;font-size:11px;font-weight:800;padding:2px 8px;border-radius:99px">'+S.pendingUsers.length+'</span>':'')+'</button>'        +'</div>'        +'</div>';
     }
   }
@@ -3798,7 +3876,7 @@ function _doRender(){
       // About section
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">ABOUT</div>'
       +'<div class="card" style="padding:0">'
-      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.1.0</span></div>'
+      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.0</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Domain</span><span style="font-size:13px;color:#4ade80;font-weight:700">rellik.ca</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Built by</span><span style="font-size:13px;color:#7c7a90;font-weight:700">Rellik & Claude Devon</span></div>'
       +'</div>'

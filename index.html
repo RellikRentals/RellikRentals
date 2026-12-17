@@ -172,6 +172,15 @@ function unitRentFor(t){
 function standardRent(t){var ur=unitRentFor(t);return ur!=null?ur:(Number(t&&t.rent)||0);}
 function monthOverride(t){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,monthKey())){var v=Number(o[monthKey()]);if(!isNaN(v))return v;}return null;}
 function effectiveRent(t){var mo=monthOverride(t);return mo!=null?mo:standardRent(t);}
+// PER-MONTH PAID: each tenant keeps paidMonths {'YYYY-MM':true/false}. The current month still uses t.paid
+// (the tenant portal, the monthly reset and the Claude connector read it). Any other month with no entry
+// counts as paid when that month's rent receipt exists, so past history shows correctly.
+function mkeyOf(y,m){return y+'-'+String(m+1).padStart(2,'0');}
+function viewMKey(){return mkeyOf(S.viewYear,S.viewMonth);}
+function mkeyLabel(key){return MONTHS[Number(key.slice(5,7))-1]+' '+key.slice(0,4);}
+function rentForMonth(t,key){var o=t&&t.rentOverrides;if(o&&Object.prototype.hasOwnProperty.call(o,key)){var v=Number(o[key]);if(!isNaN(v))return v;}return standardRent(t);}
+function hasReceiptFor(t,key){if(!t)return false;var rid=key.slice(0,4)+'-'+MONTHS[Number(key.slice(5,7))-1]+'-'+t.id;return (S.ytdRentReceipts||[]).some(function(r){return r.id===rid;});}
+function isPaidFor(t,key){if(!t)return false;if(!key||key===monthKey())return !!t.paid;var pm=t.paidMonths;if(pm&&Object.prototype.hasOwnProperty.call(pm,key))return !!pm[key];return hasReceiptFor(t,key);}
 function unitLifetimeIncome(unitId){
   if(!unitId||!S.ytdRentReceipts)return 0;
   return S.ytdRentReceipts.filter(function(r){return r.unitId===unitId;}).reduce(function(a,r){return a+(Number(r.amount)||0);},0);
@@ -1544,6 +1553,14 @@ function syncTenantReceiptMonth(t,month,year){
   return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:key,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:effectiveRent(t),month:month,year:year,date:year+'-'+String(MONTHS.indexOf(month)+1).padStart(2,'0')+'-01',status:'Paid'});});
 }
 
+// PER-MONTH PAID: receipt for one month, dated the 1st of that month (same as Backfill), that month's rent
+function syncTenantReceiptForKey(t,key){
+  var year=key.slice(0,4); var month=MONTHS[Number(key.slice(5,7))-1];
+  var keyE=t.email||('noemail_'+t.id);
+  var p=pid(keyE); var rid=year+'-'+month+'-'+t.id;
+  return ensureNoEmailOwner(t).then(function(){return fsSet('tenantReceipts/'+p+'/receipts/'+rid,{tenantEmail:keyE,tenantName:t.name,unit:t.unit,unitId:t.unitId||'',property:t.property||'',amount:rentForMonth(t,key),month:month,year:year,date:key+'-01',status:'Paid'});});
+}
+
 // ── Email ──────────────────────────────────────────────────────────
 function sendEmail(t){
   if(!t.email)return;
@@ -1822,7 +1839,8 @@ function sendRentReminder(id){
 function togglePaid(id){
   var t=S.tenants.find(function(x){return x.id===id;});
   if(!t)return;
-  var u=Object.assign({},t,{paid:!t.paid});
+  var pm=Object.assign({},t.paidMonths||{});pm[monthKey()]=!t.paid;
+  var u=Object.assign({},t,{paid:!t.paid,paidMonths:pm});
   saveTenant(u).then(function(){
     if(u.paid){
       sendEmail(u);
@@ -1831,6 +1849,20 @@ function togglePaid(id){
       syncTenantReceipt(u,month,year);
     }
   });
+}
+
+// PER-MONTH PAID: switch one month (past or future) for one tenant. The current month goes through togglePaid.
+function togglePaidMonth(id,key){
+  var t=S.tenants.find(function(x){return x.id===id;});
+  if(!t)return;
+  if(!key||key===monthKey()){togglePaid(id);return;}
+  var nowPaid=!isPaidFor(t,key);
+  if(!confirm((nowPaid?'Mark ':'Mark NOT ')+t.name+' paid for '+mkeyLabel(key)+'?'))return;
+  var pm=Object.assign({},t.paidMonths||{});pm[key]=nowPaid;
+  var u=Object.assign({},t,{paidMonths:pm});
+  saveTenant(u).then(function(){
+    if(nowPaid)return syncTenantReceiptForKey(u,key);
+  }).catch(function(e){console.error('[PAID MONTH]',e);alert('Could not save: '+(e.message||e));});
 }
 
 function toggleLocks(id){
@@ -3115,10 +3147,11 @@ function _doRender(){
     if(!filteredUtils.length) filteredUtils = S.selectedProperty==='all' ? S.utilities : S.utilities.filter(function(u){return u.property===S.selectedProperty;});
     var curYear=new Date().getFullYear();
     var viewedMonthPrefix=S.viewYear+'-'+String(S.viewMonth+1).padStart(2,'0');
-    var totalRentF=filteredTenants.reduce(function(a,t){return a+effectiveRent(t);},0);
-    var collectedF=filteredTenants.filter(function(t){return t.paid;}).reduce(function(a,t){return a+effectiveRent(t);},0);
+    var vKey=viewMKey(); // PER-MONTH PAID: figures follow the month picked at the top
+    var totalRentF=filteredTenants.reduce(function(a,t){return a+rentForMonth(t,vKey);},0);
+    var collectedF=filteredTenants.filter(function(t){return isPaidFor(t,vKey);}).reduce(function(a,t){return a+rentForMonth(t,vKey);},0);
     var outstandingF=totalRentF-collectedF;
-    var paidCountF=filteredTenants.filter(function(t){return t.paid;}).length;
+    var paidCountF=filteredTenants.filter(function(t){return isPaidFor(t,vKey);}).length;
     var totalExpF=S.receipts.filter(function(r){return (r.date||'').startsWith(viewedMonthPrefix)&&(S.selectedProperty==='all'||(r.property||'all')===S.selectedProperty||(r.property||'all')==='all');}).reduce(function(a,r){return a+(Number(r.total)||0);},0);
     var ytdExpenses=S.receipts.filter(function(r){return ((r.date||'').startsWith(String(curYear)))&&(S.selectedProperty==='all'||(r.property||'all')===S.selectedProperty||(r.property||'all')==='all');}).reduce(function(a,r){return a+(Number(r.total)||0);},0);
     var totalUtilF=filteredUtils.reduce(function(a,u){return a+(Number(u.amount)||0);},0);
@@ -3299,6 +3332,11 @@ function _doRender(){
       +[['Collected',fmtS(collectedF),'#4ade80',paidCountF+'/'+filteredTenants.length+' tenants'],['Outstanding',fmtS(outstandingF),'#fbbf24',(filteredTenants.length-paidCountF)+' pending'],['Expenses',fmtS(totalExpF),'#f87171',S.receipts.filter(function(r){return (r.date||'').startsWith(viewedMonthPrefix);}).length+' receipts'],['Utilities',fmtS(totalUtilF),'#fb923c',filteredUtils.length+' entries']]
       .map(function(s){return '<div class="card" style="margin-bottom:0;padding:14px 16px"><div style="font-size:11px;color:#7c7a90;font-weight:600;margin-bottom:6px">'+s[0].toUpperCase()+'</div><div style="font-size:20px;font-weight:800;color:'+s[2]+'">'+s[1]+'</div><div style="font-size:11px;color:#7c7a90;margin-top:2px">'+s[3]+'</div></div>';}).join('')
       +'</div>'
+      // PER-MONTH PAID: when looking at another month, list each tenant with a paid switch for that month
+      +(isCurrentMonth?'':'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><div style="font-size:14px;font-weight:700">💵 Rent for '+MONTHS[mn]+' '+yr+'</div><span style="font-size:11px;color:#7c7a90">'+paidCountF+'/'+filteredTenants.length+' paid</span></div>'
+        +(filteredTenants.length===0?'<div style="color:#7c7a90;font-size:13px;text-align:center;padding:10px 0">No tenants</div>'
+          :[].concat(filteredTenants).sort(function(a,b){return (a.property||'').localeCompare(b.property||'')||String(a.unit||'').localeCompare(String(b.unit||''),undefined,{numeric:true});}).map(function(t){var pd=isPaidFor(t,vKey);return '<div class="card-row"><div><div style="font-size:14px;font-weight:700">'+esc(t.name)+'</div><div style="font-size:12px;color:#7c7a90">'+esc(t.unit)+' · '+esc(t.property||'')+' · '+fmtS(rentForMonth(t,vKey))+'</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:11px;font-weight:700;color:'+(pd?'#4ade80':'#fbbf24')+'">'+(pd?'Paid':'Pending')+'</span><div onclick="togglePaidMonth(\''+t.id+'\',\''+vKey+'\')" style="width:48px;height:26px;border-radius:99px;background:'+(pd?'#4ade80':'#2e2c3d')+';position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:'+(pd?'23px':'3px')+';width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div></div>';}).join(''))
+        +'</div>')
       // Net income
       +'<div class="card" style="border-color:'+(netIncomeF>=0?'#4ade8044':'#f8717144')+'">'
       +'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px"><div style="font-size:14px;font-weight:700">📊 Net Income</div><span style="font-size:11px;color:#7c7a90">'+propLabel+' · '+MONTHS[mn]+' '+yr+'</span></div>'
@@ -3403,6 +3441,16 @@ function _doRender(){
         +'<div class="card-row"><span style="font-size:14px;color:#7c7a90">📧 Email Receipts</span><div onclick="toggleEmailReceipts(\''+t.id+'\')" style="width:48px;height:26px;border-radius:99px;background:'+(t.emailReceipts===false?'#2e2c3d':'#4ade80')+';position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:'+(t.emailReceipts===false?'3px':'23px')+';width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div>'
         +''
         +'</div>'
+        // PER-MONTH PAID: one switch per month, past months included
+        +(function(){
+            var py=S.paidYear||new Date().getFullYear();
+            var curK=monthKey();
+            return '<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><div style="font-size:14px;font-weight:700">💵 Rent by Month</div><div style="display:flex;align-items:center;gap:6px"><button onclick="S.paidYear='+(py-1)+';render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:8px;padding:4px 10px;color:#f0eef8;cursor:pointer;font-family:Nunito,sans-serif">‹</button><span style="font-size:13px;font-weight:700">'+py+'</span><button onclick="S.paidYear='+(py+1)+';render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:8px;padding:4px 10px;color:#f0eef8;cursor:pointer;font-family:Nunito,sans-serif">›</button></div></div>'
+              +'<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">'
+              +MONTHS.map(function(m,i){var k=mkeyOf(py,i);var pd=isPaidFor(t,k);var isCur=k===curK;var fut=k>curK;
+                return '<button onclick="togglePaidMonth(\''+t.id+'\',\''+k+'\')" style="background:'+(pd?'#4ade8022':'#22202f')+';border:1px solid '+(isCur?'#6366f1':(pd?'#4ade8055':'#2e2c3d'))+';border-radius:10px;padding:8px 4px;cursor:pointer;font-family:Nunito,sans-serif;opacity:'+(fut&&!pd?'0.5':'1')+'"><div style="font-size:12px;font-weight:800;color:#f0eef8">'+m.slice(0,3)+'</div><div style="font-size:11px;font-weight:700;color:'+(pd?'#4ade80':'#fbbf24')+'">'+(pd?'✓ Paid':'Pending')+'</div></button>';}).join('')
+              +'</div><div style="font-size:11px;color:#7c7a90;margin-top:8px">Tap a month to switch it. Marking a past month paid saves that month\'s receipt.</div></div>';
+          })()
         +'<button class="btn btn-secondary" onclick="openSheet(\'editTenant\',JSON.parse(JSON.stringify(S.tenants.find(function(x){return x.id===\''+t.id+'\';}) || {})))">✏️ Edit Tenant Info</button>'
         +'<button class="btn btn-secondary" onclick="markMovedOut(\''+t.id+'\')">Mark Moved Out</button>'
         // Maintenance requests for this tenant

@@ -97,11 +97,13 @@ label{font-size:12px;color:#7c7a90;font-weight:600;display:block;margin-bottom:5
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-app.js";
 import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-auth.js";
 import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, query, where, collectionGroup, getDocs, getDoc } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-firestore.js";
-import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-messaging.js";const app = initializeApp({apiKey:"AIzaSyAXKtBIVFazSDS8oY9tj8mmdIgGfiQgLr4",authDomain:"rellikrental.firebaseapp.com",projectId:"rellikrental",storageBucket:"rellikrental.firebasestorage.app",messagingSenderId:"1024695943624",appId:"1:1024695943624:web:aeb499cfd882b49624c0fd"});
+import { getMessaging, getToken, onMessage } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-messaging.js";
+import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.14.0/firebase-storage.js";
+const app = initializeApp({apiKey:"AIzaSyAXKtBIVFazSDS8oY9tj8mmdIgGfiQgLr4",authDomain:"rellikrental.firebaseapp.com",projectId:"rellikrental",storageBucket:"rellikrental.firebasestorage.app",messagingSenderId:"1024695943624",appId:"1:1024695943624:web:aeb499cfd882b49624c0fd"});
 window.VAPID_KEY = "BDJPT75-1EGH11dC5nk7GQV-IjgOceWwhHq0jsgax6XTXAEURjlp9K5uSGMm8X8XRRvx13yV4QiqD508FDJZW7Y";
 var _messaging = null;
 var _fcmMessaging = getMessaging(app);
-window._fb = {auth:getAuth(app),db:getFirestore(app),signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,onAuthStateChanged,sendPasswordResetEmail,collection,collectionGroup,doc,setDoc,deleteDoc,onSnapshot,query,where,getDocs,getDoc,fcmMessaging:_fcmMessaging,getToken,onMessage};
+window._fb = {auth:getAuth(app),db:getFirestore(app),signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,onAuthStateChanged,sendPasswordResetEmail,collection,collectionGroup,doc,setDoc,deleteDoc,onSnapshot,query,where,getDocs,getDoc,fcmMessaging:_fcmMessaging,getToken,onMessage,storage:getStorage(app),storageRef,uploadBytes,getDownloadURL};
 window.dispatchEvent(new Event('fbReady'));
 </script>
 
@@ -459,6 +461,92 @@ function makeReceiptFilename(vendor,total,category,date){
   var cat=(category||'Other').replace(/[^a-zA-Z0-9]/g,'');
   var suffix=S.isPartner?'-K':'';
   return mm+'-'+dd+'-'+yy+'-$'+amt+'-'+cat+suffix+'.jpg';
+}
+
+// ── Receipt photos in Firebase Storage (v5.2.2) ───────────────────
+// Each landlord has their own folder: receipts/{landlordUid}/{receiptId}/
+//   original.<ext> = the exact photo that was taken, untouched (downloads with the receipt's file name)
+//   thumb.jpg      = a small preview, only for showing in the list
+// The receipt record keeps both paths (photoPath, thumbPath). Older receipts saved to Drive have no paths and show as before.
+function receiptPhotoExt(file){
+  var t=String(file&&file.type||'').toLowerCase();
+  if(t.indexOf('png')>=0)return 'png';
+  if(t.indexOf('heic')>=0)return 'heic';
+  if(t.indexOf('heif')>=0)return 'heif';
+  if(t.indexOf('webp')>=0)return 'webp';
+  if(t.indexOf('pdf')>=0)return 'pdf';
+  var m=String(file&&file.name||'').match(/\.([a-zA-Z0-9]{2,5})$/);
+  if(m)return m[1].toLowerCase();
+  return 'jpg';
+}
+function makeReceiptThumb(file){
+  return new Promise(function(resolve,reject){
+    var img=new Image();
+    var url=URL.createObjectURL(file);
+    img.onload=function(){
+      try{
+        var max=400;var w=img.naturalWidth||img.width;var h=img.naturalHeight||img.height;
+        var sc=Math.min(1,max/Math.max(w,h));
+        var c=document.createElement('canvas');c.width=Math.max(1,Math.round(w*sc));c.height=Math.max(1,Math.round(h*sc));
+        c.getContext('2d').drawImage(img,0,0,c.width,c.height);
+        URL.revokeObjectURL(url);
+        c.toBlob(function(b){b?resolve(b):reject(new Error('Preview could not be made'));},'image/jpeg',0.7);
+      }catch(e){URL.revokeObjectURL(url);reject(e);}
+    };
+    img.onerror=function(){URL.revokeObjectURL(url);reject(new Error('Preview could not be made'));};
+    img.src=url;
+  });
+}
+function uploadReceiptPhoto(file,receiptId,niceName){
+  var f=fb();var L=treeUid();
+  if(!L)return Promise.reject(new Error('Please sign in again'));
+  var ext=receiptPhotoExt(file);
+  var base='receipts/'+L+'/'+receiptId+'/';
+  var photoPath=base+'original.'+ext;
+  var thumbPath=base+'thumb.jpg';
+  var dlName=String(niceName||'receipt').replace(/\.[a-zA-Z0-9]{2,5}$/,'').replace(/["\\]/g,'')+'.'+ext;
+  var meta={contentType:file.type||'image/jpeg',contentDisposition:'attachment; filename="'+dlName+'"',customMetadata:{receiptId:receiptId,uploadedBy:(S.user&&S.user.uid)||''}};
+  return f.uploadBytes(f.storageRef(f.storage,photoPath),file,meta).then(function(){
+    return makeReceiptThumb(file).then(function(blob){
+      return f.uploadBytes(f.storageRef(f.storage,thumbPath),blob,{contentType:'image/jpeg'}).then(function(){return thumbPath;});
+    }).catch(function(e){console.warn('[STORAGE] preview skipped:',e&&e.message||e);return '';});
+  }).then(function(tp){
+    return {photoPath:photoPath,thumbPath:tp,photoName:dlName,photoStore:'firebase'};
+  });
+}
+// Download links are looked up once per session and kept here.
+var _rcptUrls={};var _rcptUrlWait={};var _rcptRenderT=null;
+function receiptPhotoUrl(path){
+  if(!path)return Promise.reject(new Error('No photo saved for this receipt'));
+  if(_rcptUrls[path])return Promise.resolve(_rcptUrls[path]);
+  if(_rcptUrlWait[path])return _rcptUrlWait[path];
+  var f=fb();
+  _rcptUrlWait[path]=f.getDownloadURL(f.storageRef(f.storage,path)).then(function(u){_rcptUrls[path]=u;delete _rcptUrlWait[path];return u;})
+    .catch(function(e){delete _rcptUrlWait[path];_rcptUrls[path]='';throw e;});
+  return _rcptUrlWait[path];
+}
+// For the list: returns the preview link if we have it, otherwise starts looking it up and redraws once it arrives.
+function receiptThumbSrc(r){
+  if(!r||!r.thumbPath)return '';
+  var u=_rcptUrls[r.thumbPath];
+  if(u!==undefined)return u;
+  receiptPhotoUrl(r.thumbPath).then(function(){
+    clearTimeout(_rcptRenderT);_rcptRenderT=setTimeout(function(){if(!S.sheet)render();},150);
+  }).catch(function(e){console.warn('[STORAGE] preview link failed:',e&&e.message||e);});
+  return '';
+}
+function openReceiptOriginal(id){
+  var r=S.receipts.find(function(x){return x.id===id;});
+  if(!r||!r.photoPath){showRcptToast('No photo saved with this receipt',true);return;}
+  var w=window.open('','_blank');
+  receiptPhotoUrl(r.photoPath).then(function(u){
+    if(w){w.location.href=u;}else{window.location.href=u;}
+  }).catch(function(e){if(w)w.close();showRcptToast('❌ Could not open the photo: '+(e.message||e),true);});
+}
+function showRcptToast(msg,bad){
+  var t=document.createElement('div');
+  t.style.cssText='position:fixed;bottom:80px;left:50%;transform:translateX(-50%);'+(bad?'background:#f8717122;border:1px solid #f87171;color:#f87171;':'background:#1a1826;border:1px solid #2e2c3d;color:#f0eef8;')+'padding:10px 16px;border-radius:12px;font-size:12px;font-weight:700;z-index:9999;max-width:90vw;text-align:center;font-family:Nunito,sans-serif';
+  t.textContent=msg;document.body.appendChild(t);setTimeout(function(){t.remove();},6000);
 }
 
 // ── Capital Assets ────────────────────────────────────────────────
@@ -2169,23 +2257,23 @@ function doConfirmScan(){
   if(_pendingScanFile){
     var file=_pendingScanFile;
     _pendingScanFile=null;
-    console.log('Starting Drive upload:',fname,'property:',r.property,'expType:',r.expType);
-    gdriveUploadReceipt(file,fname,r.date,r.property,r.expType)
-      .then(function(data){
-        console.log('Drive response:',JSON.stringify(data));
-        var msg=data&&data.fileId?'✅ Saved to Drive!':'⚠️ Drive returned: '+JSON.stringify(data);
-        var t=document.createElement('div');
-        t.style.cssText='position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#1a1826;border:1px solid #2e2c3d;color:#f0eef8;padding:10px 16px;border-radius:12px;font-size:12px;font-weight:700;z-index:9999;max-width:90vw;text-align:center;font-family:Nunito,sans-serif';
-        t.textContent=msg;document.body.appendChild(t);setTimeout(function(){t.remove();},6000);
+    // v5.2.2: new scans save to Firebase Storage. The Drive upload (gdriveUploadReceipt) is kept for now but no longer used here.
+    console.log('Starting photo save:',fname);
+    uploadReceiptPhoto(file,r.id,fname)
+      .then(function(info){
+        var f=fb();
+        return f.setDoc(f.doc(f.db,'users/'+S.user.uid+'/receipts/'+r.id),info,{merge:true}).then(function(){
+          var loc=S.receipts.find(function(x){return x.id===r.id;});if(loc)Object.assign(loc,info);
+          console.log('Photo saved:',info.photoPath);
+          showRcptToast('✅ Photo saved with the receipt!');
+        });
       })
       .catch(function(e){
-        console.warn('Drive upload failed:',e.message||e);
-        var t=document.createElement('div');
-        t.style.cssText='position:fixed;bottom:80px;left:50%;transform:translateX(-50%);background:#f8717122;border:1px solid #f87171;color:#f87171;padding:10px 16px;border-radius:12px;font-size:12px;font-weight:700;z-index:9999;max-width:90vw;text-align:center;font-family:Nunito,sans-serif';
-        t.textContent='❌ Drive error: '+(e.message||String(e));document.body.appendChild(t);setTimeout(function(){t.remove();},6000);
+        console.warn('Photo save failed:',e&&e.message||e);
+        showRcptToast('❌ Photo not saved: '+(e&&e.message||String(e)),true);
       });
   } else {
-    console.warn('No pending file — Drive upload skipped');
+    console.warn('No pending file — photo save skipped');
   }
   _pendingScanFile=null;
 }
@@ -2332,6 +2420,7 @@ function renderSheet(){
       _erUnitSel='<div><label>Unit (optional)</label><select onchange="S.sheetData.unitId=this.value;var o=this.options[this.selectedIndex];S.sheetData.unitLabel=o?(o.getAttribute(\'data-label\')||\'\'):\'\';renderSheet()">'+_eruopts+'</select></div>';
     }
     body='<div class="frow">'+inp('Vendor','text',r.vendor||'','vendor')+inp('Date','date',r.date||'','date')+inp('Total ($)','number',r.total||'','total')+'<div><label>Category</label><select onchange="S.sheetData.category=this.value">'+CATS.map(function(c){return '<option'+(c===r.category?' selected':'')+'>'+c+'</option>';}).join('')+'</select></div>'+'<div><label>Type</label><div style="display:flex;gap:8px;margin-top:6px"><button onclick="S.sheetData.expType=\'operating\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+((r.expType||'operating')==='operating'?'#6366f1':'#2e2c3d')+';background:'+((r.expType||'operating')==='operating'?'#6366f122':'transparent')+';color:'+((r.expType||'operating')==='operating'?'#6366f1':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Operating</button><button onclick="S.sheetData.expType=\'capital\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+(r.expType==='capital'?'#fbbf24':'#2e2c3d')+';background:'+(r.expType==='capital'?'#fbbf2422':'transparent')+';color:'+(r.expType==='capital'?'#fbbf24':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Capital</button></div></div>'+'<div><label>Property</label><select onchange="S.sheetData.property=this.value;S.sheetData.unitId=\'\';S.sheetData.unitLabel=\'\';renderSheet()"><option value="all"'+((!r.property||r.property==='all')?' selected':'')+'>All Properties</option>'+S.properties.map(function(p){return '<option value="'+esc(p.name)+'"'+(r.property===p.name?' selected':'')+'>'+esc(p.name)+'</option>';}).join('')+'</select></div>'+_erUnitSel+inp('Notes (optional)','text',r.notes||'','notes','e.g. Client dinner, Unit 3 supplies...')+'</div>';
+    if(r.photoPath)body+='<button onclick="openReceiptOriginal(\''+r.id+'\')" style="width:100%;margin-top:12px;background:#6366f122;border:1px solid #6366f144;border-radius:12px;padding:12px;color:#6366f1;font-weight:700;font-size:14px;cursor:pointer;font-family:Nunito,sans-serif">⬇️ Download original photo</button>';
     footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Cancel</button><button class="btn btn-primary" onclick="doSheetEditReceipt()">Save</button></div>';
   }
   else if(S.sheet==='receiptGen'){
@@ -2398,6 +2487,7 @@ function renderSheet(){
   else if(S.sheet==='changelog'){
     title='What\'s New';
     var versions=[
+      {v:'5.2.2',items:['Receipt photos now live in the app\'s own storage — no more Google Drive sharing gymnastics for future landlords','Every landlord gets their own photo folder. Nobody peeks in anybody else\'s shoebox.','Tap a receipt\'s picture (or Edit, then Download) to get the exact photo you took, full size, untouched','The list shows a small preview so your phone isn\'t hauling around 40 full-size Home Depot receipts','Old Drive receipts stay right where they are. Nobody is being evicted today.']},
       {v:'5.2.1',items:['Receipt scanner and emails now only answer people signed in to the app. The back door is locked, the welcome mat stays out.','Strangers on the internet can no longer run up the receipt-reading bill. They will have to find their own landlord.']},
       {v:'5.2.0',items:['Rent paid per month — every month has its own paid switch, past months included','Tenant page: Rent by Month grid with year arrows','Pick a month at the top and the home screen, tenant list and tenant page all show that month','Paid marks are the record — receipts are just the proof, so clearing old receipts never flips a month back','November has been found. It was never really lost.','Claude Compatibility Lite — Claude can read your app data, and marks rent paid only when you say so. Full Extended Claude Compatibility coming soon to a landlord near you.','Multi-landlord move — every landlord gets their own walled-off data. Good fences make good neighbours.','Landlord sign-in check — the app knows who you are before it shows anything, and paused landlords are politely shown the door','Invite keys fixed — keys made before the new key index work again','Maintenance requests and notifications now live under each landlord','Bulletin board per landlord — tenants only see their own landlord\'s posts','New Firestore security rules — tenants can only read their own profile and receipts','Partner access works inside the landlord\'s own data','Tax tab can be switched on per landlord','Unit rebuild — every unit has its own rent, and each tenant is linked to their unit','Adjust month — change one month\'s rent for a tenant without touching the standard rent','Mark Moved Out keeps a former tenant\'s history and notes, and Move Back In brings them home','Lifetime income per unit on the Properties tab']},
       {v:'5.1.0',items:['Utility migration — utilities now defined per property with name, amount and lock toggle','Locked utilities carry over automatically each month without manual entry','Variable utilities stay blank until bill arrives — enter monthly from home screen','Camera vs upload toggle on expenses tab for batch scanning','Vendor database — GST/HST/address matching, auto-applies date and name corrections on scan','Editable date field on scan review screen with plausibility warning','Worker budget card on Ryan panel — hours, earned, YTD, budget balance','Paid payroll deducts from net income with Wages line in net income card','Property unit builder with notes','Shift logging with property and unit dropdowns']},
@@ -2441,7 +2531,7 @@ function renderSheet(){
           +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">'
           +'<span style="background:'+(isPhilo?'#6366f144':isGhost?'#6b5fa022':'#6366f122')+';color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:11px;font-weight:800;padding:4px 10px;border-radius:99px">v'+ver.v+'</span>'
           +(isPhilo?'<span style="background:#a78bfa22;color:#a78bfa;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">✦ Simulation Theory</span>':'')
-          +(ver.v==='5.2.1'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
+          +(ver.v==='5.2.2'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
           +'</div>'
           +ver.items.map(function(item){return '<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid '+(isPhilo?'#6366f122':isGhost?'#2a2540':'#2e2c3d')+'"><span style="color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:12px;margin-top:1px">•</span><span style="font-size:13px;color:'+(isPhilo?'#e0d8ff':'#f0eef8')+'">'+item+'</span></div>';}).join('')
           +'</div>';
@@ -3126,7 +3216,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+bph+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
       return;
     }
-    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.1</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
+    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.2</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
     return;
   }
 
@@ -3252,7 +3342,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Partner View</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.1</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.2</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="S.partnerQuickMode=false;S.tab=\'home\';render()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3316,7 +3406,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Quick Actions</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.1</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.2</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="playTap(\'camera\');document.getElementById(\'fi\').click()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3345,7 +3435,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+c+'<input type="file" id="fi" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'" /></div></div>';
       renderSheet();console.log("[HOME] early return at line 3096");return;
     }
-    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.1</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
+    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.2</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
       +propDropdown
       +'<div style="padding:0 16px">'
       +'<div class="hero"><div style="font-size:12px;color:rgba(255,255,255,0.7);font-weight:600;margin-bottom:6px">'+(S.selectedProperty==='all'?'TOTAL RENT INCOME':'RENT INCOME · '+esc(S.selectedProperty).toUpperCase())+'</div>'
@@ -3890,7 +3980,7 @@ function _doRender(){
       // About section
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">ABOUT</div>'
       +'<div class="card" style="padding:0">'
-      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.1</span></div>'
+      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.2</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Domain</span><span style="font-size:13px;color:#4ade80;font-weight:700">rellik.ca</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Built by</span><span style="font-size:13px;color:#7c7a90;font-weight:700">Rellik & Claude Devon</span></div>'
       +'</div>'
@@ -3992,7 +4082,7 @@ function _doRender(){
       +'<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">'      +'<select onchange="S.expFilterYear=this.value;render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif;width:90px">'      +['2024','2025','2026','2027'].map(function(y){return '<option'+(y===S.expFilterYear?' selected':'')+'>'+y+'</option>';}).join('')      +'</select>'      +'<select onchange="var v=this.value;if(v===\'all\'){S.expFilterMonth=\'all\';}else{S.expFilterMonth=v;}render()" style="flex:1;background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif">'      +'<option value="all"'+(S.expFilterMonth==='all'?' selected':'')+'>All Months</option>'      +MONTHS.map(function(mn,i){var m=String(i+1).padStart(2,'0');return '<option value="'+m+'"'+(S.expFilterMonth===m?' selected':'')+'>'+mn+'</option>';}).join('')      +'</select>'      +'</div>'            +'</div>'+'<div class="card">'+[].concat(filteredReceipts).sort(function(a,b){return new Date(b.date)-new Date(a.date);}).slice(0,S.showAllReceipts?9999:S.dispReceipts).map(function(r){
         var unalloc=!r.allocated;
         return '<div style="display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #2e2c3d;'+(unalloc?'border-left:3px solid #f87171;padding-left:8px;':'')+'">'
-          +(r.previewUrl?'<img src="'+r.previewUrl+'" style="width:52px;height:52px;object-fit:cover;border-radius:10px;flex-shrink:0"/>':'<div style="width:52px;height:52px;background:#22202f;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:22px">🧾</div>')
+          +(function(){var src=r.previewUrl||receiptThumbSrc(r);var tap=r.photoPath?' onclick="openReceiptOriginal(\''+r.id+'\')" title="Open the original photo"':'';var cur=r.photoPath?'cursor:pointer;':'';return src?'<img src="'+src+'"'+tap+' style="'+cur+'width:52px;height:52px;object-fit:cover;border-radius:10px;flex-shrink:0"/>':'<div'+tap+' style="'+cur+'width:52px;height:52px;background:#22202f;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:22px">🧾</div>';})()
           +'<div style="flex:1;min-width:0">'
           +'<div style="font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(r.vendor)+'</div>'+(r.seller?'<div style="font-size:11px;color:#7c7a90;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(r.seller)+'</div>':'')
           +'<div style="font-size:12px;color:#7c7a90">'+r.date+' · <span style="color:#6366f1cc">'+esc(r.category)+'</span>'+(r.property&&r.property!=='all'?' · '+esc(r.property):'')+(r.unitLabel?' · <span style="color:#4ade80cc">'+esc(r.unitLabel)+'</span>':'')+'</div>'

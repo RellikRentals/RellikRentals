@@ -23,6 +23,7 @@
 <link rel="manifest" href="manifest.json"/>
 <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&display=swap" rel="stylesheet"/>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
 html,body{height:100%;background:#0f0f13;overscroll-behavior:none}
@@ -432,7 +433,7 @@ function gdriveUploadReceipt(file, filename, date, property, expType){
   }).then(function(r){ return r.json(); });
 }
 
-function makeReceiptFilename(vendor,total,category,date){
+function makeReceiptFilename(vendor,total,category,date,ext){
   var d=new Date(date||Date.now());
   var mm=String(d.getMonth()+1).padStart(2,'0');
   var dd=String(d.getDate()).padStart(2,'0');
@@ -440,7 +441,7 @@ function makeReceiptFilename(vendor,total,category,date){
   var amt=Number(total).toFixed(2);
   var cat=(category||'Other').replace(/[^a-zA-Z0-9]/g,'');
   var suffix=S.isPartner?'-K':'';
-  return mm+'-'+dd+'-'+yy+'-$'+amt+'-'+cat+suffix+'.jpg';
+  return mm+'-'+dd+'-'+yy+'-$'+amt+'-'+cat+suffix+'.'+(ext||'jpg');
 }
 
 // ── Receipt photos in Firebase Storage (v5.2.2) ───────────────────
@@ -553,6 +554,204 @@ function showRcptToast(msg,bad){
   var t=document.createElement('div');
   t.style.cssText='position:fixed;bottom:80px;left:50%;transform:translateX(-50%);'+(bad?'background:#f8717122;border:1px solid #f87171;color:#f87171;':'background:#1a1826;border:1px solid #2e2c3d;color:#f0eef8;')+'padding:10px 16px;border-radius:12px;font-size:12px;font-weight:700;z-index:9999;max-width:90vw;text-align:center;font-family:Nunito,sans-serif';
   t.textContent=msg;document.body.appendChild(t);setTimeout(function(){t.remove();},6000);
+}
+
+// ── Receipt rework part 2 (v5.3.0) ─────────────────────────────────
+// Amazon: a receipt counts as Amazon if it is marked so, or the store name says Amazon, or the scanner found an Amazon marketplace seller.
+function isAmazonReceipt(r){
+  if(!r)return false;
+  if(r.amazon===true)return true;
+  if(r.amazon===false)return false;
+  return /amazon/i.test(String(r.vendor||''))||!!String(r.seller||'').trim()||/amazon/i.test(String(r.fileName||''));
+}
+function receiptIsPdf(r){return !!(r&&r.photoPath&&/\.pdf$/i.test(r.photoPath));}
+// File names like "2026-01-21 Heavy duty extension cord - $35.02.pdf": the date, the item and the amount come from the name.
+function parseReceiptFileName(name){
+  var base=String(name||'').replace(/\.[a-zA-Z0-9]{2,5}$/,'').trim();
+  var m=base.match(/-\s*\$\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*$/);
+  var d=base.match(/^(\d{4})-(\d{2})-(\d{2})(?!\d)/);
+  var date=null;
+  if(d){var dt=new Date(Number(d[1]),Number(d[2])-1,Number(d[3]));if(dt.getFullYear()===Number(d[1])&&dt.getMonth()===Number(d[2])-1&&dt.getDate()===Number(d[3]))date=d[0];}
+  var total=m?Number(m[1].replace(/,/g,'')):null;
+  if(total!=null&&!(total>=0))total=null;
+  if(total==null&&!date)return null;
+  var label=base.replace(/^\d{4}-\d{2}-\d{2}\s*/,'').replace(/\s*-\s*\$\s*[0-9][0-9,]*(?:\.[0-9]{1,2})?\s*$/,'').trim();
+  return {total:total,date:date,label:label};
+}
+// "Minus personal items": the sheet keeps _full (receipt total) and _personal; the saved total is what's left.
+function rcptInitAmounts(d){
+  if(d._full===undefined){d._full=(d.fullTotal!=null&&d.fullTotal!=='')?d.fullTotal:(d.total!=null?d.total:'');d._personal=d.personalAmount?d.personalAmount:'';}
+}
+function rcptClaimOf(d){var full=Number(d._full)||0;var p=Number(d._personal)||0;return Math.round((full-p)*100)/100;}
+function rcptClaimText(d){
+  var p=Number(d._personal)||0;
+  if(!p)return 'The whole receipt counts as the expense.';
+  var c=rcptClaimOf(d);
+  return (c<0?'⚠️ Personal is more than the receipt total. ':'')+'Expense saved: <b style="color:#f87171">$'+c.toFixed(2)+'</b> (receipt $'+(Number(d._full)||0).toFixed(2)+' minus $'+p.toFixed(2)+' personal)';
+}
+function rcptAmtUpdate(){
+  var el=document.getElementById('rcptClaimLine');if(el)el.innerHTML=rcptClaimText(S.sheetData);
+  var t=document.getElementById('rcptClaimTop');if(t)t.textContent='$'+rcptClaimOf(S.sheetData).toFixed(2);
+}
+function rcptAmtInputs(d){
+  rcptInitAmounts(d);
+  var st='width:100%;box-sizing:border-box';
+  return '<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">'
+    +'<div><label>Total on receipt ($)</label><input type="number" step="0.01" inputmode="decimal" value="'+esc(String(d._full))+'" oninput="S.sheetData._full=this.value;rcptAmtUpdate()" style="'+st+'"/></div>'
+    +'<div><label>Minus personal items ($)</label><input type="number" step="0.01" inputmode="decimal" placeholder="0.00" value="'+esc(String(d._personal))+'" oninput="S.sheetData._personal=this.value;rcptAmtUpdate()" style="'+st+'"/></div>'
+    +'</div>'
+    +'<div id="rcptClaimLine" style="font-size:12px;color:#7c7a90;margin-top:-2px">'+rcptClaimText(d)+'</div>';
+}
+function rcptApplyAmounts(r){
+  var full=Math.round((Number(r._full)||0)*100)/100;var p=Math.round((Number(r._personal)||0)*100)/100;
+  delete r._full;delete r._personal;
+  if(p>0){r.fullTotal=full;r.personalAmount=p;r.total=Math.round((full-p)*100)/100;}
+  else{r.total=full;delete r.fullTotal;delete r.personalAmount;}
+  return r;
+}
+function rcptAmazonToggle(d){
+  var on=isAmazonReceipt(d);
+  return '<div onclick="S.sheetData.amazon='+(on?'false':'true')+';renderSheet()" style="display:flex;align-items:center;gap:10px;background:#22202f;border:1px solid '+(on?'#f59e0b':'#2e2c3d')+';border-radius:12px;padding:10px 12px;cursor:pointer">'
+    +'<div style="width:20px;height:20px;border-radius:6px;border:2px solid '+(on?'#f59e0b':'#4a4860')+';background:'+(on?'#f59e0b':'transparent')+';display:flex;align-items:center;justify-content:center;flex-shrink:0">'+(on?'<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3"><polyline points="20 6 9 17 4 12"/></svg>':'')+'</div>'
+    +'<div><div style="font-size:13px;font-weight:700">📦 Amazon order</div><div style="font-size:11px;color:#7c7a90">Shows under the Amazon filter, whatever the store name says</div></div></div>';
+}
+function rcptMimeFromName(name){
+  var e=(String(name||'').match(/\.([a-zA-Z0-9]{2,5})$/)||[])[1];e=(e||'').toLowerCase();
+  return {jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',heic:'image/heic',heif:'image/heif',webp:'image/webp',gif:'image/gif',pdf:'application/pdf'}[e]||'';
+}
+// Opens a file picker without it being wiped by a redraw.
+function pickReceiptFiles(mode,id){
+  var i=document.createElement('input');i.type='file';i.style.display='none';
+  i.accept=mode==='import'?'.zip,application/zip,image/*,application/pdf':'image/*,application/pdf';
+  if(mode==='import')i.multiple=true;
+  i.onchange=function(){var fl=Array.prototype.slice.call(i.files||[]);i.remove();if(!fl.length)return;if(mode==='import')importOldReceiptPhotos(fl);else attachReceiptFile(id,fl[0]);};
+  document.body.appendChild(i);i.click();
+}
+function saveReceiptPhotoInfo(id,info){
+  var f=fb();
+  return f.setDoc(f.doc(f.db,'users/'+S.user.uid+'/receipts/'+id),info,{merge:true}).then(function(){
+    var loc=S.receipts.find(function(x){return x.id===id;});if(loc)Object.assign(loc,info);
+  });
+}
+// One old receipt: attach its photo or PDF by hand (Edit sheet).
+function attachReceiptFile(id,file){
+  var r=S.receipts.find(function(x){return x.id===id;});
+  if(!r){showRcptToast('Could not find that receipt',true);return;}
+  if(!rcptMimeFromName(file.name)&&!/^image\//.test(file.type||'')&&file.type!=='application/pdf'){showRcptToast('Please pick a photo or a PDF',true);return;}
+  showRcptToast('⏳ Saving the photo…');
+  var ext=receiptPhotoExt(file);
+  var nice=r.fileName||makeReceiptFilename(r.vendor,r.total,r.category,r.date,ext);
+  uploadReceiptPhoto(file,id,nice).then(function(info){
+    return saveReceiptPhotoInfo(id,info).then(function(){
+      if(S.sheet==='editReceipt'&&S.sheetData&&S.sheetData.id===id){Object.assign(S.sheetData,info);renderSheet();}
+      showRcptToast('✅ Photo saved with the receipt!');render();
+    });
+  }).catch(function(e){showRcptToast('❌ Photo not saved: '+(e&&e.message||String(e)),true);});
+}
+// Old receipts: bring in their photos from the Google Drive download (a zip, or loose files), matched by file name.
+function importOldReceiptPhotos(files){
+  var d=S.sheetData||{};
+  if(S.sheet!=='importPhotos'){openSheet('importPhotos',{});d=S.sheetData;}
+  d.busy=true;d.result=null;d.progress='Reading files…';renderSheet();
+  var entries=[];
+  var reads=files.map(function(file){
+    var isZip=/\.zip$/i.test(file.name||'')||/zip/i.test(file.type||'');
+    if(!isZip){entries.push({name:file.name,get:function(){return Promise.resolve(file);}});return Promise.resolve();}
+    if(!window.JSZip)return Promise.reject(new Error('The zip reader did not load. Refresh and try again.'));
+    return readFileBuffer(file).then(function(buf){return JSZip.loadAsync(buf);}).then(function(z){
+      z.forEach(function(path,entry){
+        if(entry.dir)return;
+        var nm=path.split('/').pop();
+        if(!nm||nm.charAt(0)==='.'||/^__MACOSX/.test(path))return;
+        entries.push({name:nm,get:function(){return entry.async('uint8array').then(function(b){return new File([b],nm,{type:rcptMimeFromName(nm)||'application/octet-stream'});});}});
+      });
+    });
+  });
+  var res={saved:[],noMatch:[],twoMatch:[],failed:[],skipped:0,already:0};
+  Promise.all(reads).then(function(){
+    var need={};var known={};
+    S.receipts.forEach(function(r){if(!r.fileName)return;var k=String(r.fileName).toLowerCase().trim();known[k]=true;if(r.photoPath)return;(need[k]=need[k]||[]).push(r);});
+    var done={};
+    var i=0;
+    function next(){
+      if(i>=entries.length)return Promise.resolve();
+      var en=entries[i++];
+      var prog=document.getElementById('importProg');if(prog)prog.textContent='Working on '+i+' of '+entries.length+'…';
+      d.progress='Working on '+i+' of '+entries.length+'…';
+      if(!rcptMimeFromName(en.name)){res.skipped++;return next();}
+      var k=String(en.name).toLowerCase().trim();
+      var list=(need[k]||[]).filter(function(r){return !done[r.id];});
+      if(list.length===0){if(known[k])res.already++;else res.noMatch.push(en.name);return next();}
+      if(list.length>1){res.twoMatch.push(en.name);return next();}
+      var r=list[0];done[r.id]=true;
+      return en.get().then(function(file){return uploadReceiptPhoto(file,r.id,r.fileName);})
+        .then(function(info){return saveReceiptPhotoInfo(r.id,info);})
+        .then(function(){res.saved.push(en.name);})
+        .catch(function(e){done[r.id]=false;res.failed.push(en.name+' ('+(e&&e.message||e)+')');})
+        .then(next);
+    }
+    return next();
+  }).catch(function(e){res.failed.push('Could not read the files: '+(e&&e.message||e));})
+  .then(function(){
+    d.busy=false;d.result=res;
+    if(S.sheet==='importPhotos'){S.sheetData=d;renderSheet();}
+    render();
+    console.log('[IMPORT] photos saved:',res.saved.length,'no match:',res.noMatch.length,'two matches:',res.twoMatch.length,'failed:',res.failed.length);
+  });
+}
+// Date-range zip: every receipt photo in the range, plus a list of all the receipts (receipts.csv).
+function readFileBuffer(file){
+  return new Promise(function(resolve,reject){var fr=new FileReader();fr.onload=function(){resolve(fr.result);};fr.onerror=function(){reject(new Error('Could not read '+(file.name||'the file')));};fr.readAsArrayBuffer(file);});
+}
+function receiptsInRange(d){
+  return S.receipts.filter(function(r){
+    if(!r.date||r.date<(d.from||'0000')||r.date>(d.to||'9999'))return false;
+    if(d.amazonOnly&&!isAmazonReceipt(r))return false;
+    return true;
+  }).sort(function(a,b){return a.date<b.date?-1:a.date>b.date?1:0;});
+}
+function csvCell(v){v=v==null?'':String(v);return /[",\n\r]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;}
+function downloadReceiptsZip(){
+  var d=S.sheetData;
+  if(d.busy)return;
+  if(!window.JSZip){showRcptToast('The zip maker did not load. Refresh and try again.',true);return;}
+  if(d.from&&d.to&&d.from>d.to){showRcptToast('The From date is after the To date',true);return;}
+  var list=receiptsInRange(d);
+  if(!list.length){showRcptToast('No receipts in those dates',true);return;}
+  d.busy=true;d.progress='Starting…';d.failed=[];renderSheet();
+  var zip=new JSZip();var used={};
+  var rows=[['Date','Vendor','Seller','Category','Property','Unit','Type','Expense amount','Receipt total','Personal items','Amazon','Photo file','Notes'].join(',')];
+  var i=0;
+  function setProg(t){d.progress=t;var el=document.getElementById('zipProg');if(el)el.textContent=t;}
+  function next(){
+    if(i>=list.length)return Promise.resolve();
+    var r=list[i++];
+    setProg('Adding '+i+' of '+list.length+'…');
+    var fname='';
+    var p=Promise.resolve();
+    if(r.photoPath){
+      var ext=(r.photoPath.match(/\.([a-zA-Z0-9]{2,5})$/)||[])[1]||'jpg';
+      var base=(r.date+' '+String(r.vendor||'Receipt')+' - $'+(Number(r.total)||0).toFixed(2)).replace(/[\\\/:*?"<>|]+/g,' ').replace(/\s+/g,' ').trim();
+      fname=base+'.'+ext;var n=2;while(used[fname.toLowerCase()]){fname=base+' ('+(n++)+').'+ext;}used[fname.toLowerCase()]=true;
+      p=receiptPhotoUrl(r.photoPath).then(function(u){return fetch(u);}).then(function(res){if(!res.ok)throw new Error('HTTP '+res.status);return res.blob();})
+        .then(function(b){zip.file(fname,b);})
+        .catch(function(e){d.failed.push(r.date+' '+(r.vendor||'')+' ('+(e&&e.message||e)+')');fname='(photo could not be added)';});
+    }
+    return p.then(function(){
+      rows.push([r.date,r.vendor,r.seller||'',r.category,r.property&&r.property!=='all'?r.property:'All',r.unitLabel||'',r.expType||'operating',(Number(r.total)||0).toFixed(2),r.fullTotal!=null?Number(r.fullTotal).toFixed(2):(Number(r.total)||0).toFixed(2),r.personalAmount?Number(r.personalAmount).toFixed(2):'',isAmazonReceipt(r)?'yes':'',r.photoPath?fname:'(no photo saved)',r.notes||''].map(csvCell).join(','));
+    }).then(next);
+  }
+  next().then(function(){
+    zip.file('receipts.csv','\ufeff'+rows.join('\r\n'));
+    setProg('Packing the zip…');
+    return zip.generateAsync({type:'uint8array'});
+  }).then(function(bytes){
+    var blob=new Blob([bytes],{type:'application/zip'});
+    var a=document.createElement('a');a.href=URL.createObjectURL(blob);
+    a.download='RellikRentals receipts '+(d.from||'start')+' to '+(d.to||'today')+(d.amazonOnly?' (Amazon)':'')+'.zip';
+    document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},4000);
+    d.busy=false;d.done=true;setProg('');if(S.sheet==='receiptZip')renderSheet();
+  }).catch(function(e){d.busy=false;setProg('');showRcptToast('❌ Zip failed: '+(e&&e.message||e),true);if(S.sheet==='receiptZip')renderSheet();});
 }
 
 // ── Capital Assets ────────────────────────────────────────────────
@@ -2142,9 +2341,113 @@ function doGeneratePDFs(){
 }
 
 function handleFileScan(file){
-  if(!file||!file.type.startsWith('image/')){S.scanError='Please upload an image.';render();return;}
+  var isPdf=!!file&&(String(file.type||'').toLowerCase()==='application/pdf'||/\.pdf$/i.test(file.name||''));
+  if(!file||!(isPdf||String(file.type||'').startsWith('image/'))){S.scanError='Please upload a photo or a PDF.';render();return;}
   S.scanError='';S.scanning=true;S.quickMode=false;if(!S.vendorDBScanMode)S.tab='receipts';render();
-  var previewUrl=URL.createObjectURL(file);
+  var previewUrl=isPdf?null:URL.createObjectURL(file);
+  var fromName=parseReceiptFileName(file.name);
+  function scanWith(block){
+      var prompt='Analyze this receipt (a photo or a PDF). Respond ONLY with valid JSON, no markdown, no explanation: {"vendor":"store name","seller":"third-party seller name or empty string","date":"YYYY-MM-DD","total":number,"category":"one of: Repairs & Maintenance, Utilities, Insurance, Property Tax, Supplies, Landscaping, Cleaning, Business Meals, Other","items":["item1"],"confidence":"high|medium|low","gst":"business registration number from receipt (GST/HST number, digits only) or empty string if not found"}. AMAZON RULE: If the receipt shows amazon.ca, amazon.com, an Amazon logo, "Amazon.com.ca ULC", or an Amazon order number formatted like 702-XXXXXXX-XXXXXXX (any 3 digits, then 7 digits, then 7 digits), set "vendor" to exactly "Amazon". For an Amazon order summary, "total" is the Grand Total / Order Total including tax. Then read the "Sold by / Vendu par" line: if the seller there is NOT Amazon (a third-party marketplace seller), put that seller name in "seller"; if it is sold by Amazon directly, leave "seller" empty. For every non-Amazon receipt, leave "seller" empty. IMPORTANT date rules: Always output date as YYYY-MM-DD, and use ONLY the transaction/purchase date (when the sale happened). IGNORE every other date on the receipt such as survey deadlines, contest end dates, return or exchange windows, valid-until dates, and last-day-to dates. If the transaction date has a spelled-out month (e.g. 06 April 2026 means April 6), trust that over a numeric date. If year is 2-digit like 26 expand to 2026. If date is ambiguous use store location — Canadian stores use DD/MM/YYYY, US stores use MM/DD/YYYY. If still uncertain prefer DD/MM/YYYY for Canadian receipts. If not a receipt set total to 0.';
+      var reqBody=JSON.stringify({model:'claude-sonnet-4-6',max_tokens:800,messages:[{role:'user',content:[block,{type:'text',text:prompt}]}]});
+      workerFetch('/',{method:'POST',headers:{'Content-Type':'application/json'},body:reqBody})
+      .then(function(r){return r.json();})
+      .then(function(data){
+        if(!data||!data.content||!Array.isArray(data.content)){console.warn('[SCAN] Bad response:',JSON.stringify(data));S.scanError='Scan failed — please try again.';S.scanning=false;render();return;}
+        var txt=data.content.map(function(b){return b.text||'';}).join('').replace(/```json|```/g,'').trim();
+        var clean=txt.replace(/[\u0000-\u001F\u007F-\u009F]/g,'').replace(/[^\x20-\x7E\xA0-\uFFFF]/g,'').trim();
+        var result;try{result=JSON.parse(clean);}catch(e){S.scanError='Could not read receipt — try a clearer photo.';S.scanning=false;render();return;}
+        if(!result||typeof result!=='object'){S.scanError='Could not read receipt — try a clearer photo.';S.scanning=false;render();return;}
+        // Apply vendor database (GST-based corrections take priority)
+        result=applyVendorDB(result, clean);
+        // Apply vendor alias map (legacy fallback)
+        if(S.vendorAliases&&S.vendorAliases.length>0){
+          var vendorCheck=(result.vendor||'').toLowerCase();
+          var fullCheck=vendorCheck+'|'+clean.toLowerCase();
+          S.vendorAliases.forEach(function(a){
+            if(fullCheck.indexOf(a.trigger.toLowerCase())!==-1){
+              result.vendor=a.name;
+              if(a.flipDate&&result.date&&result.date.match(/^\d{4}-\d{2}-\d{2}$/)){
+                var parts=result.date.split('-');
+                result.date=parts[0]+'-'+parts[2]+'-'+parts[1];
+              }
+            }
+          });
+        }
+        // Fix 2-digit year (e.g. 21/04/21 -> 2026-04-21)
+        if(result.date){
+          var curFullYear=new Date().getFullYear();
+          // Handle YYYY-MM-DD with 2-digit year like 21-04-21
+          result.date=result.date.replace(/^(\d{2})-(\d{2})-(\d{2})$/,function(m,y,mo,d){
+            return curFullYear+'-'+mo+'-'+d;
+          });
+          // Handle 2-digit year in first position of any format
+          result.date=result.date.replace(/^(\d{2})\/(\d{2})\/(\d{2})$/,function(m,d,mo,y){
+            return curFullYear+'-'+mo+'-'+d;
+          });
+          // If year portion is clearly 2-digit (e.g. 2021 scanned as 21)
+          var yearMatch=result.date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+          if(yearMatch&&Number(yearMatch[1])<100){
+            result.date=curFullYear+'-'+yearMatch[2]+'-'+yearMatch[3];
+          }
+        }
+        var r={id:mkid(),fileName:file.name,previewUrl:previewUrl,vendor:result.vendor||'Unknown',seller:result.seller||'',date:result.date||new Date().toISOString().slice(0,10),total:Number(result.total)||0,category:result.category||'Other',property:S.properties.length>0?S.properties[0].name:'all',expType:'operating',items:result.items||[],confidence:result.confidence||'low'};
+        // v5.3.0: a file named like "2026-01-21 Item - $35.02.pdf" gives the date, the amount and a note.
+        if(fromName){
+          if(fromName.total!=null){r.total=fromName.total;r.amountFromName=true;}
+          if(fromName.date)r.date=fromName.date;
+          if(fromName.label&&!r.notes)r.notes=fromName.label;
+        }
+        r.amazon=isAmazonReceipt(r);
+        _pendingScanFile=file;
+        // Check for duplicate — skip if scanning to vendor database
+        var dupCheck=!S.vendorDBScanMode&&S.receipts.find(function(x){
+          return x.vendor&&r.vendor&&x.vendor.toLowerCase()===r.vendor.toLowerCase()
+            && Math.abs(Number(x.total)-Number(r.total))<0.01
+            && x.date===r.date;
+        });
+        if(dupCheck){
+          S.scanning=false;
+          S._pendingDupReceipt=r;
+          S.scanError='';
+          render();
+          if(confirm('Possible duplicate: '+r.vendor+' $'+r.total+' on '+r.date+' already exists.\nScan anyway?')){
+            openSheet('confirmScan',Object.assign({},r));
+          } else {
+            _pendingScanFile=null;
+            S._pendingDupReceipt=null;
+          }
+          return;
+        }
+        // If scanning to vendor database, show vendor entry sheet instead of receipt confirm
+        if(S.vendorDBScanMode){
+          var gstNum=(result.gst||'').replace(/\D/g,'').slice(0,9);
+          if(!gstNum){var gstM=clean.match(/\d{9}RT\d{4}/);if(!gstM){var hstM=clean.match(/H\.?S\.?T#?\s*(\d{9})/);if(hstM)gstM=[hstM[1]];}gstNum=gstM?gstM[0]:'';}gstNum=(gstNum||'').replace(/\D/g,'').slice(0,9);
+        
+          S.vendorDBScanMode=false;
+          S.scanning=false;
+          openSheet('addVendorDB',{
+            id:gstNum||mkid(),
+            gst:gstNum,
+            vendor:result.vendor||'',
+            displayName:result.vendor||'',
+            flipDate:false,
+            rawDate:result.date||'',
+          });
+          return;
+        }
+        openSheet('confirmScan',Object.assign({},r));
+      })
+      .catch(function(e){var msg=e&&e.message?e.message:String(e);S.scanError='Scan error: '+msg.slice(0,80);console.error('Scanner error:',e);})
+      .finally(function(){S.scanning=false;render();});
+  }
+  // v5.3.0: PDFs (like Amazon order summaries) go to the scanner as they are.
+  if(isPdf){
+    var rd=new FileReader();
+    rd.onload=function(){var b64=String(rd.result||'').split(',')[1]||'';scanWith({type:'document',source:{type:'base64',media_type:'application/pdf',data:b64}});};
+    rd.onerror=function(){S.scanError='Could not read that PDF.';S.scanning=false;render();};
+    rd.readAsDataURL(file);
+    return;
+  }
   // Compress image to stay under 5MB API limit
   var img=new Image();
   img.onload=function(){
@@ -2159,91 +2462,7 @@ function handleFileScan(file){
     // If still too big, compress more
     if(dataUrl.length*0.75>4500000){dataUrl=canvas.toDataURL('image/jpeg',0.65);}
     var base64=dataUrl.split(',')[1];
-    var prompt='Analyze this receipt image. Respond ONLY with valid JSON, no markdown, no explanation: {"vendor":"store name","seller":"third-party seller name or empty string","date":"YYYY-MM-DD","total":number,"category":"one of: Repairs & Maintenance, Utilities, Insurance, Property Tax, Supplies, Landscaping, Cleaning, Business Meals, Other","items":["item1"],"confidence":"high|medium|low","gst":"business registration number from receipt (GST/HST number, digits only) or empty string if not found"}. AMAZON RULE: If the receipt shows amazon.ca, amazon.com, an Amazon logo, or an order number formatted like 702-XXXXXXX-XXXXXXX, set "vendor" to exactly "Amazon". Then read the "Sold by / Vendu par" line: if the seller there is NOT Amazon (a third-party marketplace seller), put that seller name in "seller"; if it is sold by Amazon directly, leave "seller" empty. For every non-Amazon receipt, leave "seller" empty. IMPORTANT date rules: Always output date as YYYY-MM-DD, and use ONLY the transaction/purchase date (when the sale happened). IGNORE every other date on the receipt such as survey deadlines, contest end dates, return or exchange windows, valid-until dates, and last-day-to dates. If the transaction date has a spelled-out month (e.g. 06 April 2026 means April 6), trust that over a numeric date. If year is 2-digit like 26 expand to 2026. If date is ambiguous use store location — Canadian stores use DD/MM/YYYY, US stores use MM/DD/YYYY. If still uncertain prefer DD/MM/YYYY for Canadian receipts. If not a receipt set total to 0.';
-    var reqBody=JSON.stringify({model:'claude-sonnet-4-6',max_tokens:800,messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:'image/jpeg',data:base64}},{type:'text',text:prompt}]}]});
-    workerFetch('/',{method:'POST',headers:{'Content-Type':'application/json'},body:reqBody})
-    .then(function(r){return r.json();})
-    .then(function(data){
-      if(!data||!data.content||!Array.isArray(data.content)){console.warn('[SCAN] Bad response:',JSON.stringify(data));S.scanError='Scan failed — please try again.';S.scanning=false;render();return;}
-      var txt=data.content.map(function(b){return b.text||'';}).join('').replace(/```json|```/g,'').trim();
-      var clean=txt.replace(/[\u0000-\u001F\u007F-\u009F]/g,'').replace(/[^\x20-\x7E\xA0-\uFFFF]/g,'').trim();
-      var result;try{result=JSON.parse(clean);}catch(e){S.scanError='Could not read receipt — try a clearer photo.';S.scanning=false;render();return;}
-      if(!result||typeof result!=='object'){S.scanError='Could not read receipt — try a clearer photo.';S.scanning=false;render();return;}
-      // Apply vendor database (GST-based corrections take priority)
-      result=applyVendorDB(result, clean);
-      // Apply vendor alias map (legacy fallback)
-      if(S.vendorAliases&&S.vendorAliases.length>0){
-        var vendorCheck=(result.vendor||'').toLowerCase();
-        var fullCheck=vendorCheck+'|'+clean.toLowerCase();
-        S.vendorAliases.forEach(function(a){
-          if(fullCheck.indexOf(a.trigger.toLowerCase())!==-1){
-            result.vendor=a.name;
-            if(a.flipDate&&result.date&&result.date.match(/^\d{4}-\d{2}-\d{2}$/)){
-              var parts=result.date.split('-');
-              result.date=parts[0]+'-'+parts[2]+'-'+parts[1];
-            }
-          }
-        });
-      }
-      // Fix 2-digit year (e.g. 21/04/21 -> 2026-04-21)
-      if(result.date){
-        var curFullYear=new Date().getFullYear();
-        // Handle YYYY-MM-DD with 2-digit year like 21-04-21
-        result.date=result.date.replace(/^(\d{2})-(\d{2})-(\d{2})$/,function(m,y,mo,d){
-          return curFullYear+'-'+mo+'-'+d;
-        });
-        // Handle 2-digit year in first position of any format
-        result.date=result.date.replace(/^(\d{2})\/(\d{2})\/(\d{2})$/,function(m,d,mo,y){
-          return curFullYear+'-'+mo+'-'+d;
-        });
-        // If year portion is clearly 2-digit (e.g. 2021 scanned as 21)
-        var yearMatch=result.date.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-        if(yearMatch&&Number(yearMatch[1])<100){
-          result.date=curFullYear+'-'+yearMatch[2]+'-'+yearMatch[3];
-        }
-      }
-      var r={id:mkid(),fileName:file.name,previewUrl:previewUrl,vendor:result.vendor||'Unknown',seller:result.seller||'',date:result.date||new Date().toISOString().slice(0,10),total:Number(result.total)||0,category:result.category||'Other',property:S.properties.length>0?S.properties[0].name:'all',expType:'operating',items:result.items||[],confidence:result.confidence||'low'};
-      _pendingScanFile=file;
-      // Check for duplicate — skip if scanning to vendor database
-      var dupCheck=!S.vendorDBScanMode&&S.receipts.find(function(x){
-        return x.vendor&&r.vendor&&x.vendor.toLowerCase()===r.vendor.toLowerCase()
-          && Math.abs(Number(x.total)-Number(r.total))<0.01
-          && x.date===r.date;
-      });
-      if(dupCheck){
-        S.scanning=false;
-        S._pendingDupReceipt=r;
-        S.scanError='';
-        render();
-        if(confirm('Possible duplicate: '+r.vendor+' $'+r.total+' on '+r.date+' already exists.\nScan anyway?')){
-          openSheet('confirmScan',Object.assign({},r));
-        } else {
-          _pendingScanFile=null;
-          S._pendingDupReceipt=null;
-        }
-        return;
-      }
-      // If scanning to vendor database, show vendor entry sheet instead of receipt confirm
-      if(S.vendorDBScanMode){
-        var gstNum=(result.gst||'').replace(/\D/g,'').slice(0,9);
-        if(!gstNum){var gstM=clean.match(/\d{9}RT\d{4}/);if(!gstM){var hstM=clean.match(/H\.?S\.?T#?\s*(\d{9})/);if(hstM)gstM=[hstM[1]];}gstNum=gstM?gstM[0]:'';}gstNum=(gstNum||'').replace(/\D/g,'').slice(0,9);
-        
-        S.vendorDBScanMode=false;
-        S.scanning=false;
-        openSheet('addVendorDB',{
-          id:gstNum||mkid(),
-          gst:gstNum,
-          vendor:result.vendor||'',
-          displayName:result.vendor||'',
-          flipDate:false,
-          rawDate:result.date||'',
-        });
-        return;
-      }
-      openSheet('confirmScan',Object.assign({},r));
-    })
-    .catch(function(e){var msg=e&&e.message?e.message:String(e);S.scanError='Scan error: '+msg.slice(0,80);console.error('Scanner error:',e);})
-    .finally(function(){S.scanning=false;render();});
+    scanWith({type:'image',source:{type:'base64',media_type:'image/jpeg',data:base64}});
   };
   img.src=URL.createObjectURL(file);
 }
@@ -2251,7 +2470,9 @@ function handleFileScan(file){
 
 function doConfirmScan(){
   var r=Object.assign({},S.sheetData,{id:mkid()});
-  var fname=makeReceiptFilename(r.vendor,r.total,r.category,r.date);
+  if(r._full!==undefined&&rcptClaimOf(r)<0){showRcptToast('Personal items are more than the receipt total',true);return;}
+  if(r._full!==undefined)rcptApplyAmounts(r);
+  var fname=makeReceiptFilename(r.vendor,r.total,r.category,r.date,_pendingScanFile?receiptPhotoExt(_pendingScanFile):'jpg');
   r.fileName=fname;
   closeSheet();
   S.tab='receipts';
@@ -2414,6 +2635,49 @@ function renderSheet(){
     body='<div class="frow">'+inp('Utility Name','text',S.sheetData.name||'','name','e.g. Hydro, Gas, Water')+inp('Amount ($)','number',S.sheetData.amount||'','amount','0.00')+uPropSel+'</div>';
     footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Cancel</button><button class="btn btn-primary" onclick="doSheetAddUtil()">Add</button></div>';
   }
+  else if(S.sheet==='receiptZip'){
+    var zd=S.sheetData;
+    var zl=receiptsInRange(zd);var zp=zl.filter(function(r){return r.photoPath;}).length;
+    title='⬇️ Download receipts';
+    if(zd.done){
+      body='<div style="text-align:center"><div style="font-size:48px;margin-bottom:12px">✅</div><div style="font-size:17px;font-weight:800;color:#4ade80;margin-bottom:6px">Zip downloaded</div><div style="font-size:13px;color:#7c7a90">'+zp+' photo'+(zp!==1?'s':'')+' plus receipts.csv, a list of all '+zl.length+' receipts</div>'
+        +(zd.failed&&zd.failed.length?'<div style="margin-top:12px;font-size:12px;color:#fbbf24;text-align:left">⚠️ '+zd.failed.length+' photo'+(zd.failed.length!==1?'s':'')+' could not be added:<br>'+zd.failed.slice(0,10).map(esc).join('<br>')+'</div>':'')+'</div>';
+      footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Done</button><button class="btn btn-primary" onclick="S.sheetData.done=false;renderSheet()">Another</button></div>';
+    }else{
+      body='<div class="frow">'
+        +'<div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label>From</label><input type="date" value="'+esc(zd.from||'')+'" onchange="S.sheetData.from=this.value;renderSheet()" style="width:100%;box-sizing:border-box"/></div><div><label>To</label><input type="date" value="'+esc(zd.to||'')+'" onchange="S.sheetData.to=this.value;renderSheet()" style="width:100%;box-sizing:border-box"/></div></div>'
+        +'<div onclick="S.sheetData.amazonOnly=!S.sheetData.amazonOnly;renderSheet()" style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13px;font-weight:700"><div style="width:20px;height:20px;border-radius:6px;border:2px solid '+(zd.amazonOnly?'#f59e0b':'#4a4860')+';background:'+(zd.amazonOnly?'#f59e0b':'transparent')+'"></div>📦 Amazon receipts only</div>'
+        +'<div style="background:#22202f;border-radius:12px;padding:12px;font-size:13px;color:#f0eef8">'+zl.length+' receipt'+(zl.length!==1?'s':'')+' in these dates, '+zp+' with a photo.<div style="font-size:11px;color:#7c7a90;margin-top:4px">The zip has each photo, named by date, store and amount, plus receipts.csv listing all '+zl.length+' (it opens in Excel or Sheets).</div></div>'
+        +'<div id="zipProg" style="font-size:12px;color:#6366f1;font-weight:700;min-height:16px">'+esc(zd.busy?(zd.progress||''):'')+'</div>'
+        +'</div>';
+      footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Cancel</button><button class="btn btn-primary" onclick="downloadReceiptsZip()" '+(zd.busy||!zl.length?'disabled':'')+'>'+(zd.busy?'⏳ Making zip…':'⬇ Download zip')+'</button></div>';
+    }
+  }
+  else if(S.sheet==='importPhotos'){
+    var idd=S.sheetData;var ires=idd.result;
+    var stillMissing=S.receipts.filter(function(r){return !r.photoPath;});
+    title='🗂️ Bring in old photos';
+    if(idd.busy){
+      body='<div style="text-align:center;padding:20px 0"><div style="font-size:36px;margin-bottom:10px">⏳</div><div id="importProg" style="font-size:14px;font-weight:700">'+esc(idd.progress||'Working…')+'</div><div style="font-size:12px;color:#7c7a90;margin-top:6px">Keep this screen open until it finishes.</div></div>';
+      footer='';
+    }else if(ires){
+      body='<div class="frow">'
+        +'<div style="background:#4ade8022;border-radius:12px;padding:12px;font-size:14px;font-weight:800;color:#4ade80">✅ '+ires.saved.length+' photo'+(ires.saved.length!==1?'s':'')+' saved with their receipts</div>'
+        +(ires.already?'<div style="font-size:12px;color:#7c7a90">'+ires.already+' already had a photo, so I left '+(ires.already!==1?'them':'it')+' alone.</div>':'')
+        +(ires.failed.length?'<div style="font-size:12px;color:#f87171"><b>Could not save ('+ires.failed.length+'):</b><br>'+ires.failed.slice(0,15).map(esc).join('<br>')+'</div>':'')
+        +(ires.twoMatch.length?'<div style="font-size:12px;color:#fbbf24"><b>Two receipts share this name, so I left it ('+ires.twoMatch.length+'):</b><br>'+ires.twoMatch.slice(0,15).map(esc).join('<br>')+'</div>':'')
+        +(ires.noMatch.length?'<div style="font-size:12px;color:#7c7a90"><b>No receipt with this name ('+ires.noMatch.length+'):</b><br>'+ires.noMatch.slice(0,20).map(esc).join('<br>')+(ires.noMatch.length>20?'<br>…and '+(ires.noMatch.length-20)+' more':'')+'</div>':'')
+        +'<div style="font-size:12px;color:#7c7a90">'+stillMissing.length+' receipt'+(stillMissing.length!==1?'s':'')+' still without a photo. You can attach one by hand: tap Edit on the receipt, then Attach photo or PDF.</div>'
+        +'</div>';
+      footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Done</button><button class="btn btn-primary" onclick="pickReceiptFiles(\'import\')">Pick more</button></div>';
+    }else{
+      body='<div class="frow">'
+        +'<div style="font-size:13px;color:#f0eef8;line-height:1.5">'+stillMissing.length+(stillMissing.length!==1?' receipts have':' receipt has')+' no photo in the app yet. Their photos are in Google Drive, in the RellikRentals folder.</div>'
+        +'<div style="background:#22202f;border-radius:12px;padding:12px;font-size:12px;color:#7c7a90;line-height:1.6">1. In Google Drive, download the RellikRentals folder (Drive makes it a zip).<br>2. Tap the button below and pick that zip. Loose photos work too.<br>3. Each photo goes to the receipt with the same file name. Receipts that already have a photo are left alone, and nothing in Drive changes.</div>'
+        +'</div>';
+      footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Cancel</button><button class="btn btn-primary" onclick="pickReceiptFiles(\'import\')">Pick the zip or photos</button></div>';
+    }
+  }
   else if(S.sheet==='editReceipt'){
     var r=S.sheetData; title='Edit Receipt';
     var _erProp=S.properties.filter(function(p){return p.name===r.property;})[0];
@@ -2425,8 +2689,9 @@ function renderSheet(){
       }).join('');
       _erUnitSel='<div><label>Unit (optional)</label><select onchange="S.sheetData.unitId=this.value;var o=this.options[this.selectedIndex];S.sheetData.unitLabel=o?(o.getAttribute(\'data-label\')||\'\'):\'\';renderSheet()">'+_eruopts+'</select></div>';
     }
-    body='<div class="frow">'+inp('Vendor','text',r.vendor||'','vendor')+inp('Date','date',r.date||'','date')+inp('Total ($)','number',r.total||'','total')+'<div><label>Category</label><select onchange="S.sheetData.category=this.value">'+CATS.map(function(c){return '<option'+(c===r.category?' selected':'')+'>'+c+'</option>';}).join('')+'</select></div>'+'<div><label>Type</label><div style="display:flex;gap:8px;margin-top:6px"><button onclick="S.sheetData.expType=\'operating\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+((r.expType||'operating')==='operating'?'#6366f1':'#2e2c3d')+';background:'+((r.expType||'operating')==='operating'?'#6366f122':'transparent')+';color:'+((r.expType||'operating')==='operating'?'#6366f1':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Operating</button><button onclick="S.sheetData.expType=\'capital\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+(r.expType==='capital'?'#fbbf24':'#2e2c3d')+';background:'+(r.expType==='capital'?'#fbbf2422':'transparent')+';color:'+(r.expType==='capital'?'#fbbf24':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Capital</button></div></div>'+'<div><label>Property</label><select onchange="S.sheetData.property=this.value;S.sheetData.unitId=\'\';S.sheetData.unitLabel=\'\';renderSheet()"><option value="all"'+((!r.property||r.property==='all')?' selected':'')+'>All Properties</option>'+S.properties.map(function(p){return '<option value="'+esc(p.name)+'"'+(r.property===p.name?' selected':'')+'>'+esc(p.name)+'</option>';}).join('')+'</select></div>'+_erUnitSel+inp('Notes (optional)','text',r.notes||'','notes','e.g. Client dinner, Unit 3 supplies...')+'</div>';
-    if(r.photoPath)body+='<button onclick="openReceiptOriginal(\''+r.id+'\')" style="width:100%;margin-top:12px;background:#6366f122;border:1px solid #6366f144;border-radius:12px;padding:12px;color:#6366f1;font-weight:700;font-size:14px;cursor:pointer;font-family:Nunito,sans-serif">🖼️ View photo</button>';
+    body='<div class="frow">'+inp('Vendor','text',r.vendor||'','vendor')+inp('Date','date',r.date||'','date')+rcptAmtInputs(r)+rcptAmazonToggle(r)+'<div><label>Category</label><select onchange="S.sheetData.category=this.value">'+CATS.map(function(c){return '<option'+(c===r.category?' selected':'')+'>'+c+'</option>';}).join('')+'</select></div>'+'<div><label>Type</label><div style="display:flex;gap:8px;margin-top:6px"><button onclick="S.sheetData.expType=\'operating\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+((r.expType||'operating')==='operating'?'#6366f1':'#2e2c3d')+';background:'+((r.expType||'operating')==='operating'?'#6366f122':'transparent')+';color:'+((r.expType||'operating')==='operating'?'#6366f1':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Operating</button><button onclick="S.sheetData.expType=\'capital\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+(r.expType==='capital'?'#fbbf24':'#2e2c3d')+';background:'+(r.expType==='capital'?'#fbbf2422':'transparent')+';color:'+(r.expType==='capital'?'#fbbf24':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Capital</button></div></div>'+'<div><label>Property</label><select onchange="S.sheetData.property=this.value;S.sheetData.unitId=\'\';S.sheetData.unitLabel=\'\';renderSheet()"><option value="all"'+((!r.property||r.property==='all')?' selected':'')+'>All Properties</option>'+S.properties.map(function(p){return '<option value="'+esc(p.name)+'"'+(r.property===p.name?' selected':'')+'>'+esc(p.name)+'</option>';}).join('')+'</select></div>'+_erUnitSel+inp('Notes (optional)','text',r.notes||'','notes','e.g. Client dinner, Unit 3 supplies...')+'</div>';
+    if(r.photoPath)body+='<button onclick="openReceiptOriginal(\''+r.id+'\')" style="width:100%;margin-top:12px;background:#6366f122;border:1px solid #6366f144;border-radius:12px;padding:12px;color:#6366f1;font-weight:700;font-size:14px;cursor:pointer;font-family:Nunito,sans-serif">'+(receiptIsPdf(r)?'📄 View PDF':'🖼️ View photo')+'</button>';
+    else body+='<button onclick="pickReceiptFiles(\'attach\',\''+r.id+'\')" style="width:100%;margin-top:12px;background:#22202f;border:1px dashed #6366f1;border-radius:12px;padding:12px;color:#6366f1;font-weight:700;font-size:14px;cursor:pointer;font-family:Nunito,sans-serif">📎 Attach photo or PDF</button>';
     footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet()">Cancel</button><button class="btn btn-primary" onclick="doSheetEditReceipt()">Save</button></div>';
   }
   else if(S.sheet==='receiptGen'){
@@ -2498,6 +2763,7 @@ function renderSheet(){
       +'<button onclick="closeSheet()" aria-label="Close" style="background:#2e2c3d;border:none;border-radius:99px;width:40px;height:40px;min-width:40px;color:#f0eef8;font-size:18px;font-weight:800;cursor:pointer;font-family:Nunito,sans-serif;line-height:1">✕</button>'
       +'</div>';
     var versions=[
+      {v:'5.3.0',items:['Receipt rework, part two. The shoebox is officially retired.','PDFs scan now. Amazon order summaries go straight in, no screenshotting a screenshot of a PDF.','Name a file like "2026-01-21 Extension cord - $35.02" and the app takes the date, the amount and the note right from the name. The scanner is mildly offended but will get over it.','New Minus personal items box: put in what was yours, and only the business part counts. What happens in the personal column stays in the personal column.','📦 Amazon filter. Every Amazon order shows up there, even the ones that swear they were sold by a company named entirely in capital letters.','⬇️ Download zip: pick a date range and get every receipt photo plus a receipts.csv list. CRA audit mode: unlocked.','🗂️ Old photos: hand the app your Google Drive download and it moves each photo onto its receipt by file name. Any receipt can also take a photo or PDF by hand from Edit.']},
       {v:'5.2.5',items:['The What\'s New log now has a ✕ at the top, so you can leave without scrolling past every version since the dawn of time. It stays pinned while you scroll. Loyal little guy.','The Close button at the bottom is still there for the scenic route.','The psychedelic login tunnel has been retired, along with its on/off switch that never actually switched anything off. The mushrooms have been notified.']},
       {v:'5.2.4',items:['What if a Boltzmann brain doesn\'t just appear once? Given enough time it keeps reassembling, and picks up right where it left off. Quantum immortality, no subscription required.','And what if the universe is fair about it? If random matter can clump into a mind, there is no reason antimatter isn\'t doing the same thing somewhere out in the dark.','Same thoughts. Same memories. Opposite charge. Drifting.','Then one day the two of them meet. Boom. Not death, completion. The equation balances and the loop finally closes.','Maybe the cosmic voids aren\'t empty. Maybe they\'re just where the loops already ended.','The pattern persists. Until it doesn\'t.'],_philosophical:true},
       {v:'5.2.3',items:['Tapping a receipt photo now opens it right on screen instead of flinging it into your Downloads folder','Download button sits at the bottom of the photo for when you actually want to keep it','Tap outside the photo or the ✕ to close. No receipts were harmed in the making of this update.']},
@@ -2545,7 +2811,7 @@ function renderSheet(){
           +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">'
           +'<span style="background:'+(isPhilo?'#6366f144':isGhost?'#6b5fa022':'#6366f122')+';color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:11px;font-weight:800;padding:4px 10px;border-radius:99px">v'+ver.v+'</span>'
           +(isPhilo?'<span style="background:#a78bfa22;color:#a78bfa;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">✦ Simulation Theory</span>':'')
-          +(ver.v==='5.2.5'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
+          +(ver.v==='5.3.0'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
           +'</div>'
           +ver.items.map(function(item){return '<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid '+(isPhilo?'#6366f122':isGhost?'#2a2540':'#2e2c3d')+'"><span style="color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:12px;margin-top:1px">•</span><span style="font-size:13px;color:'+(isPhilo?'#e0d8ff':'#f0eef8')+'">'+item+'</span></div>';}).join('')
           +'</div>';
@@ -2661,10 +2927,12 @@ function renderSheet(){
     }
     var previewHtml=d.previewUrl?'<div style="text-align:center;margin-bottom:4px"><img src="'+d.previewUrl+'" style="max-width:100%;max-height:160px;border-radius:12px;object-fit:cover"/></div>':'';
     body='<div class="frow">'+previewHtml
-      +'<div style="background:#22202f;border-radius:12px;padding:12px;margin-bottom:4px"><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><div style="font-size:11px;color:#7c7a90">Vendor</div><div style="font-weight:700">'+esc(d.vendor)+'</div>'+(d.seller?'<div style="font-size:10px;color:#7c7a90;margin-top:1px">'+esc(d.seller)+'</div>':'')+'</div><div><div style="font-size:11px;color:#7c7a90">Total</div><div style="font-weight:700;color:#f87171">$'+Number(d.total).toFixed(2)+'</div></div><div><div style="font-size:11px;color:#7c7a90">Date</div><input type="date" value="'+esc(d.date)+'" oninput="S.sheetData.date=this.value;renderSheet()" style="background:#2e2c3d;border:1px solid #3e3c4d;border-radius:8px;padding:4px 8px;color:#f0eef8;font-size:12px;font-family:Nunito,sans-serif;outline:none"/></div><div><div style="font-size:11px;color:#7c7a90">Category</div><div style="font-weight:700">'+esc(d.category)+'</div></div></div></div>'
+      +'<div style="background:#22202f;border-radius:12px;padding:12px;margin-bottom:4px"><div style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><div style="font-size:11px;color:#7c7a90">Vendor</div><div style="font-weight:700">'+esc(d.vendor)+'</div>'+(d.seller?'<div style="font-size:10px;color:#7c7a90;margin-top:1px">'+esc(d.seller)+'</div>':'')+'</div><div><div style="font-size:11px;color:#7c7a90">Expense</div><div id="rcptClaimTop" style="font-weight:700;color:#f87171">$'+(rcptInitAmounts(d),rcptClaimOf(d)).toFixed(2)+'</div>'+(d.amountFromName?'<div style="font-size:10px;color:#4ade80;margin-top:1px">from the file name</div>':'')+'</div><div><div style="font-size:11px;color:#7c7a90">Date</div><input type="date" value="'+esc(d.date)+'" oninput="S.sheetData.date=this.value;renderSheet()" style="background:#2e2c3d;border:1px solid #3e3c4d;border-radius:8px;padding:4px 8px;color:#f0eef8;font-size:12px;font-family:Nunito,sans-serif;outline:none"/></div><div><div style="font-size:11px;color:#7c7a90">Category</div><div style="font-weight:700">'+esc(d.category)+'</div></div></div></div>'
+      +rcptAmtInputs(d)
+      +rcptAmazonToggle(d)
       +propSel+_rcptUnitSel
       +'<div><label>Type</label><div style="display:flex;gap:8px;margin-top:6px"><button onclick="S.sheetData.expType=\'operating\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+((d.expType||'operating')==='operating'?'#6366f1':'#2e2c3d')+';background:'+((d.expType||'operating')==='operating'?'#6366f122':'transparent')+';color:'+((d.expType||'operating')==='operating'?'#6366f1':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Operating</button><button onclick="S.sheetData.expType=\'capital\';renderSheet()" style="flex:1;padding:10px;border-radius:10px;border:2px solid '+(d.expType==='capital'?'#fbbf24':'#2e2c3d')+';background:'+(d.expType==='capital'?'#fbbf2422':'transparent')+';color:'+(d.expType==='capital'?'#fbbf24':'#7c7a90')+';font-weight:700;font-size:13px;cursor:pointer;font-family:Nunito,sans-serif">Capital</button></div></div>'
-      '<div style="background:#4ade8022;border-radius:10px;padding:8px 12px;font-size:11px;color:#4ade80;font-weight:700">📁 Will upload to: RellikRentals → '+(d.property&&d.property!=='all'?esc(d.property):'General')+' → '+(d.expType==='capital'?'Capital':'Operating')+'</div>'
+      '<div style="background:#4ade8022;border-radius:10px;padding:8px 12px;font-size:11px;color:#4ade80;font-weight:700">📁 The '+(d.previewUrl?'photo':'file')+' saves with the receipt in the app</div>'
       +'</div>';
     footer='<div class="btn-row"><button class="btn btn-secondary" onclick="closeSheet();_pendingScanFile=null;">Discard</button><button class="btn btn-primary" onclick="doConfirmScan()">Save & Upload</button></div>';
   }
@@ -2805,7 +3073,12 @@ function doSheetSaveMortgage(){
 }
 function doSheetEditProp(){var d=S.sheetData;var ul=d.unitsList||[];var utl=d.utilitiesList||[];closeSheet();saveProp(Object.assign({},d,{unitsList:ul,units:ul.length,utilitiesList:utl}));}
 function doSheetAddUtil(){if(!S.sheetData.name||!S.sheetData.amount){alert('Name and amount required');return;}var d=S.sheetData;closeSheet();var utilDate=new Date(S.viewYear,S.viewMonth,1).toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'});var mk=S.viewYear+'-'+String(S.viewMonth+1).padStart(2,'0');saveUtil({id:mkid(),name:d.name,amount:Number(d.amount)||0,property:d.property||'',date:utilDate},mk);}
-function doSheetEditReceipt(){var r=Object.assign({},S.sheetData,{total:Number(S.sheetData.total)});closeSheet();saveReceipt(r);}
+function doSheetEditReceipt(){
+  var r=Object.assign({},S.sheetData);
+  if(r._full!==undefined){if(rcptClaimOf(r)<0){showRcptToast('Personal items are more than the receipt total',true);return;}rcptApplyAmounts(r);}
+  else r.total=Number(r.total);
+  closeSheet();saveReceipt(r);
+}
 function applyMonthPicker(){
   S.viewMonth=S.sheetData.month;
   S.viewYear=S.sheetData.year;
@@ -3230,7 +3503,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+bph+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
       return;
     }
-    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
+    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.3.0</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
     return;
   }
 
@@ -3356,7 +3629,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Partner View</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.3.0</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="S.partnerQuickMode=false;S.tab=\'home\';render()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3420,7 +3693,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Quick Actions</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.3.0</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="playTap(\'camera\');document.getElementById(\'fi\').click()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3449,7 +3722,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+c+'<input type="file" id="fi" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'" /></div></div>';
       renderSheet();console.log("[HOME] early return at line 3096");return;
     }
-    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
+    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.3.0</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
       +propDropdown
       +'<div style="padding:0 16px">'
       +'<div class="hero"><div style="font-size:12px;color:rgba(255,255,255,0.7);font-weight:600;margin-bottom:6px">'+(S.selectedProperty==='all'?'TOTAL RENT INCOME':'RENT INCOME · '+esc(S.selectedProperty).toUpperCase())+'</div>'
@@ -3993,7 +4266,7 @@ function _doRender(){
       // About section
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">ABOUT</div>'
       +'<div class="card" style="padding:0">'
-      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.5</span></div>'
+      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.3.0</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Domain</span><span style="font-size:13px;color:#4ade80;font-weight:700">rellik.ca</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Built by</span><span style="font-size:13px;color:#7c7a90;font-weight:700">Rellik & Claude Devon</span></div>'
       +'</div>'
@@ -4012,8 +4285,10 @@ function _doRender(){
       if(S.receiptTypeFilter==='operating'&&(r.expType||'operating')!=='operating') return false;
       if(S.expFilterMonth!=='all'&&r.date&&!r.date.startsWith(S.expFilterYear+'-'+S.expFilterMonth)) return false;
       if(S.expCatFilter&&S.expCatFilter!=='all'&&r.category!==S.expCatFilter) return false;
+      if(S.amazonOnly&&!isAmazonReceipt(r)) return false;
       return true;
     });
+    var noPhotoCount=S.receipts.filter(function(r){return !r.photoPath;}).length;
     var byCat=filteredReceipts.reduce(function(a,r){a[r.category]=(a[r.category]||0)+Number(r.total);return a;},{});
     var filteredTotal=filteredReceipts.reduce(function(a,r){return a+(Number(r.total)||0);},0);
     var btnStyle=function(type){return 'padding:7px 16px;border-radius:99px;border:none;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif;background:'+(S.receiptTypeFilter===type?'#6366f1':'#22202f')+';color:'+(S.receiptTypeFilter===type?'#fff':'#7c7a90');};
@@ -4056,11 +4331,11 @@ function _doRender(){
             }).join('');
           })())
         +'</div></div>';
-      root.innerHTML='<div id="app"><div class="scroll" id="main-scroll">'+c+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div><input type="file" id="fi" accept="image/*" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'"/><input type="file" id="fi-cam" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'"/></div>'+nav+'</div>';
+      root.innerHTML='<div id="app"><div class="scroll" id="main-scroll">'+c+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div><input type="file" id="fi" accept="image/*,application/pdf" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'"/><input type="file" id="fi-cam" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'"/></div>'+nav+'</div>';
       return;
     }
     c='<div class="top-bar"><div class="page-title">Expenses</div>'+'</div>'      +'<div style="padding:0 16px">'      +'<div class="card" style="text-align:center;padding:28px 16px;cursor:pointer;border-style:dashed;border-color:'+(S.scanning?'#6366f1':'#2e2c3d')+'" onclick="if(!S.scanning){playTap(\'camera\');S.showScanPrompt=true;render()}">'
-      +'<input type="file" id="fi" accept="image/*" style="display:none" onchange="handleFileScan(this.files[0])"/>'
+      +'<input type="file" id="fi" accept="image/*,application/pdf" style="display:none" onchange="handleFileScan(this.files[0])"/>'
       +'<input type="file" id="fi-cam" accept="image/*" capture="environment" style="display:none" onchange="handleFileScan(this.files[0])"/>'
       +(S.scanning?'<div style="font-size:28px;margin-bottom:8px">🔍</div><div style="font-weight:700;margin-bottom:4px">Scanning receipt…</div><div style="font-size:13px;color:#7c7a90">AI is reading your receipt</div><div style="margin-top:12px;display:flex;justify-content:center;gap:5px"><span class="dot" style="animation:pulse 1.2s 0s infinite"></span><span class="dot" style="animation:pulse 1.2s 0.4s infinite"></span><span class="dot" style="animation:pulse 1.2s 0.8s infinite"></span></div>'
         :'<div style="margin-bottom:10px">'+ICO.upload+'</div><div style="font-weight:700;margin-bottom:4px">Tap to upload receipt</div><div style="font-size:13px;color:#7c7a90">AI reads the total automatically</div>')
@@ -4090,22 +4365,29 @@ function _doRender(){
         +'</div>'
       :'')
       +(S.scanError?'<div style="background:#fbbf2422;border-radius:12px;padding:12px 14px;margin-bottom:12px;color:#fbbf24;font-size:13px">⚠️ '+esc(S.scanError)+'</div>':'')
-      +'<div style="display:flex;justify-content:space-between;align-items:center;margin:4px 4px 10px">'+'<div style="font-size:15px;font-weight:800">🧾 Receipts</div>'+(filteredReceipts.length>0?'<div style="font-size:16px;font-weight:800;color:#f87171">'+fmt(filteredTotal)+'</div>':'')+'</div>'      +'<div class="card" style="margin-bottom:12px">'      +'<div style="display:flex;gap:8px;margin-bottom:10px;align-items:center"><button onclick="S.receiptTypeFilter=\'all\';render()" style="'+btnStyle('all')+'">All</button><button onclick="S.receiptTypeFilter=\'operating\';render()" style="'+btnStyle('operating')+'">Operating</button><button onclick="S.receiptTypeFilter=\'capital\';render()" style="'+btnStyle('capital')+'">Capital</button></div>'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;margin:4px 4px 10px">'+'<div style="font-size:15px;font-weight:800">🧾 Receipts</div>'+(filteredReceipts.length>0?'<div style="font-size:16px;font-weight:800;color:#f87171">'+fmt(filteredTotal)+'</div>':'')+'</div>'      +'<div class="card" style="margin-bottom:12px">'      +'<div style="display:flex;gap:8px;margin-bottom:10px;align-items:center"><button onclick="S.receiptTypeFilter=\'all\';render()" style="'+btnStyle('all')+'">All</button><button onclick="S.receiptTypeFilter=\'operating\';render()" style="'+btnStyle('operating')+'">Operating</button><button onclick="S.receiptTypeFilter=\'capital\';render()" style="'+btnStyle('capital')+'">Capital</button><button onclick="S.amazonOnly=!S.amazonOnly;render()" style="margin-left:auto;padding:7px 12px;border-radius:99px;border:none;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif;background:'+(S.amazonOnly?'#f59e0b':'#22202f')+';color:'+(S.amazonOnly?'#1a1826':'#7c7a90')+'">📦 Amazon</button></div>'
       +(Object.keys(byCat).length>0?'<div style="margin-bottom:12px"><select onchange="S.expCatFilter=this.value;render()" style="width:100%;background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 12px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif"><option value="all"'+(S.expCatFilter==='all'?' selected':'')+'>All Categories — '+fmtS(Object.values(byCat).reduce(function(a,v){return a+v;},0))+'</option>'+Object.entries(byCat).sort(function(a,b){return b[1]-a[1];}).map(function(e){return '<option value="'+esc(e[0])+'"'+(S.expCatFilter===e[0]?' selected':'')+'>'+esc(e[0])+' — '+fmtS(e[1])+'</option>';}).join('')+'</select></div>':'')
-      +'<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">'      +'<select onchange="S.expFilterYear=this.value;render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif;width:90px">'      +['2024','2025','2026','2027'].map(function(y){return '<option'+(y===S.expFilterYear?' selected':'')+'>'+y+'</option>';}).join('')      +'</select>'      +'<select onchange="var v=this.value;if(v===\'all\'){S.expFilterMonth=\'all\';}else{S.expFilterMonth=v;}render()" style="flex:1;background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif">'      +'<option value="all"'+(S.expFilterMonth==='all'?' selected':'')+'>All Months</option>'      +MONTHS.map(function(mn,i){var m=String(i+1).padStart(2,'0');return '<option value="'+m+'"'+(S.expFilterMonth===m?' selected':'')+'>'+mn+'</option>';}).join('')      +'</select>'      +'</div>'            +'</div>'+'<div class="card">'+[].concat(filteredReceipts).sort(function(a,b){return new Date(b.date)-new Date(a.date);}).slice(0,S.showAllReceipts?9999:S.dispReceipts).map(function(r){
+      +'<div style="display:flex;gap:8px;align-items:center;margin-bottom:12px">'      +'<select onchange="S.expFilterYear=this.value;render()" style="background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif;width:90px">'      +['2024','2025','2026','2027'].map(function(y){return '<option'+(y===S.expFilterYear?' selected':'')+'>'+y+'</option>';}).join('')      +'</select>'      +'<select onchange="var v=this.value;if(v===\'all\'){S.expFilterMonth=\'all\';}else{S.expFilterMonth=v;}render()" style="flex:1;background:#22202f;border:1px solid #2e2c3d;border-radius:10px;padding:8px 10px;color:#f0eef8;font-size:13px;font-family:Nunito,sans-serif">'      +'<option value="all"'+(S.expFilterMonth==='all'?' selected':'')+'>All Months</option>'      +MONTHS.map(function(mn,i){var m=String(i+1).padStart(2,'0');return '<option value="'+m+'"'+(S.expFilterMonth===m?' selected':'')+'>'+mn+'</option>';}).join('')      +'</select>'      +'</div>'            +'</div>'
+      +'<div style="display:flex;gap:8px;margin-bottom:12px">'
+      +'<button onclick="openSheet(\'receiptZip\',{from:new Date().getFullYear()+\'-01-01\',to:new Date().toISOString().slice(0,10),amazonOnly:!!S.amazonOnly})" style="flex:1;background:#22202f;border:1px solid #2e2c3d;border-radius:12px;padding:10px;color:#f0eef8;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">⬇️ Download zip</button>'
+      +(noPhotoCount>0?'<button onclick="openSheet(\'importPhotos\',{})" style="flex:1;background:#22202f;border:1px solid #2e2c3d;border-radius:12px;padding:10px;color:#f0eef8;font-weight:700;font-size:12px;cursor:pointer;font-family:Nunito,sans-serif">🗂️ Old photos ('+noPhotoCount+')</button>':'')
+      +'</div>'
+      +'<div class="card">'+[].concat(filteredReceipts).sort(function(a,b){return new Date(b.date)-new Date(a.date);}).slice(0,S.showAllReceipts?9999:S.dispReceipts).map(function(r){
         var unalloc=!r.allocated;
         return '<div style="display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid #2e2c3d;'+(unalloc?'border-left:3px solid #f87171;padding-left:8px;':'')+'">'
-          +(function(){var src=r.previewUrl||receiptThumbSrc(r);var tap=r.photoPath?' onclick="openReceiptOriginal(\''+r.id+'\')" title="View the photo"':'';var cur=r.photoPath?'cursor:pointer;':'';return src?'<img src="'+src+'"'+tap+' style="'+cur+'width:52px;height:52px;object-fit:cover;border-radius:10px;flex-shrink:0"/>':'<div'+tap+' style="'+cur+'width:52px;height:52px;background:#22202f;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:22px">🧾</div>';})()
+          +(function(){var src=r.previewUrl||receiptThumbSrc(r);var tap=r.photoPath?' onclick="openReceiptOriginal(\''+r.id+'\')" title="View the photo"':'';var cur=r.photoPath?'cursor:pointer;':'';return src?'<img src="'+src+'"'+tap+' style="'+cur+'width:52px;height:52px;object-fit:cover;border-radius:10px;flex-shrink:0"/>':'<div'+tap+' style="'+cur+'width:52px;height:52px;background:#22202f;border-radius:10px;flex-shrink:0;display:flex;align-items:center;justify-content:center;font-size:22px">'+(receiptIsPdf(r)?'📄':'🧾')+'</div>';})()
           +'<div style="flex:1;min-width:0">'
           +'<div style="font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(r.vendor)+'</div>'+(r.seller?'<div style="font-size:11px;color:#7c7a90;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(r.seller)+'</div>':'')
           +'<div style="font-size:12px;color:#7c7a90">'+r.date+' · <span style="color:#6366f1cc">'+esc(r.category)+'</span>'+(r.property&&r.property!=='all'?' · '+esc(r.property):'')+(r.unitLabel?' · <span style="color:#4ade80cc">'+esc(r.unitLabel)+'</span>':'')+'</div>'
           +(r.expType==='capital'?'<div style="display:inline-block;background:#fbbf2422;color:#fbbf24;font-size:10px;font-weight:700;padding:2px 8px;border-radius:99px;margin-top:3px">CAPITAL</div>':'')
+          +(isAmazonReceipt(r)&&!/amazon/i.test(String(r.vendor||''))?'<div style="display:inline-block;background:#f59e0b22;color:#f59e0b;font-size:10px;font-weight:700;padding:2px 8px;border-radius:99px;margin-top:3px;margin-left:4px">AMAZON</div>':'')
           +(r.fileName?'<div style="font-size:10px;color:#4a4860;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">📎 '+esc(r.fileName)+'</div>':'')
           +(r.notes?'<div style="font-size:11px;color:#7c7a90;font-style:italic;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'+esc(r.notes)+'</div>':'')
           +(unalloc?'<button onclick="event.stopPropagation();fsSet(\'users/\'+S.user.uid+\'/receipts/\'+\''+r.id+'\',Object.assign({},S.receipts.find(function(x){return x.id===\''+r.id+'\'})||{},{allocated:true}))" style="margin-top:6px;background:#f8717122;border:1px solid #f8717144;border-radius:8px;padding:4px 10px;color:#f87171;font-weight:700;font-size:11px;cursor:pointer;font-family:Nunito,sans-serif">Allocate</button>':'<span style="margin-top:6px;display:inline-block;background:#4ade8022;border:1px solid #4ade8044;border-radius:8px;padding:4px 10px;color:#4ade80;font-weight:700;font-size:11px;font-family:Nunito,sans-serif">✓ Allocated</span>')
           +'</div>'
           +'<div style="text-align:right;flex-shrink:0">'
           +'<div style="font-size:17px;font-weight:800;color:#f87171">'+fmtS(r.total)+'</div>'
+          +(r.personalAmount?'<div style="font-size:10px;color:#7c7a90;margin-top:1px">receipt '+fmtS(r.fullTotal)+' − '+fmtS(r.personalAmount)+' personal</div>':'')
           +'<div style="display:flex;gap:6px;margin-top:6px;justify-content:flex-end">'
           +'<button onclick="openSheet(\'editReceipt\',JSON.parse(JSON.stringify(S.receipts.find(function(x){return x.id===\''+r.id+'\';}) || {})))" style="background:#22202f;border:1px solid #2e2c3d;border-radius:8px;padding:6px 10px;cursor:pointer;color:#7c7a90">'+ICO.edit+'</button>'
           +'<button onclick="delReceipt(\''+r.id+'\')" style="background:#f8717122;border:1px solid #f8717133;border-radius:8px;padding:6px 10px;cursor:pointer;color:#f87171">'+ICO.trash+'</button>'

@@ -68,26 +68,6 @@ label{font-size:12px;color:#7c7a90;font-weight:600;display:block;margin-bottom:5
 .auth-wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;padding:32px 24px;background:#0f0f13}
 .auth-card{background:#1a1927;border:1px solid #2e2c3d;border-radius:24px;padding:28px 24px;width:100%;max-width:380px}
 .auth-error{background:#f8717122;border:1px solid #f8717133;border-radius:10px;padding:10px 14px;color:#f87171;font-size:13px;margin-bottom:14px}
-/* ── Splash Animation ─────────────────────────────────────── */
-#splash{position:fixed;inset:0;z-index:9999;background:#0a0812;overflow:hidden;display:flex;align-items:center;justify-content:center;}
-#splash.fade-out{animation:splashFadeOut 1s forwards;}
-@keyframes splashFadeOut{to{opacity:0;pointer-events:none;}}
-.tunnel-wrap{width:100%;height:100%;position:relative;perspective:600px;display:flex;align-items:center;justify-content:center;}
-.tunnel-floor{position:absolute;bottom:0;left:0;right:0;height:55%;transform-style:preserve-3d;}
-.cobble-row{position:absolute;width:100%;display:flex;gap:2px;}
-.cobble{flex:1;border-radius:3px;border:1px solid rgba(255,255,255,0.08);}
-.mushroom{position:absolute;bottom:30%;display:flex;flex-direction:column;align-items:center;}
-.mush-cap{border-radius:50% 50% 0 0;}
-.mush-stem{background:rgba(255,255,255,0.6);border-radius:2px;}
-.door-frame{position:absolute;border:4px solid;border-radius:8px 8px 0 0;transform-origin:center bottom;display:flex;align-items:center;justify-content:center;}
-.door-panel{width:100%;height:100%;border-radius:6px 6px 0 0;transform-origin:left center;}
-.welcome-text{position:absolute;font-family:Nunito,sans-serif;font-weight:900;color:#fff;text-shadow:0 0 40px #8b5cf6,0 0 80px #6366f1;opacity:0;letter-spacing:-1px;text-align:center;}
-.skip-btn{position:absolute;top:20px;right:20px;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.2);border-radius:99px;padding:6px 16px;color:rgba(255,255,255,0.6);font-family:Nunito,sans-serif;font-size:12px;font-weight:700;cursor:pointer;z-index:10;}
-@keyframes tunnelPulse{0%,100%{filter:hue-rotate(0deg) brightness(1);}50%{filter:hue-rotate(40deg) brightness(1.2);}}
-@keyframes doorSwing{0%{transform:perspective(400px) rotateY(0deg);}100%{transform:perspective(400px) rotateY(-85deg);}}
-@keyframes welcomeFade{0%{opacity:0;transform:scale(0.8);}60%{opacity:1;transform:scale(1.05);}100%{opacity:1;transform:scale(1);}}
-@keyframes dashFade{0%{opacity:1;}100%{opacity:0;}}
-@keyframes tunnelZoom{0%{transform:scale(1);}100%{transform:scale(2.5);}}
 </style>
 </head>
 <body>
@@ -2512,13 +2492,14 @@ function renderSheet(){
   }
   else if(S.sheet==='changelog'){
     title='What\'s New';
-    // v5.2.4: second close X at the top of the log, stays pinned while you scroll
+    // v5.2.5: second close X at the top of the log, stays pinned while you scroll
     titleHtml='<div style="position:sticky;top:0;z-index:5;background:#1a1927;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;margin:-8px 0 12px">'
       +'<div style="font-size:18px;font-weight:800">What\'s New</div>'
       +'<button onclick="closeSheet()" aria-label="Close" style="background:#2e2c3d;border:none;border-radius:99px;width:40px;height:40px;min-width:40px;color:#f0eef8;font-size:18px;font-weight:800;cursor:pointer;font-family:Nunito,sans-serif;line-height:1">✕</button>'
       +'</div>';
     var versions=[
-      {v:'5.2.4',items:['The What\'s New log now has a ✕ at the top, so you can leave without scrolling past every version since the dawn of time','The ✕ follows you down the page as you scroll. Loyal little guy.','The Close button at the bottom is still there for the scenic route.']},
+      {v:'5.2.5',items:['The What\'s New log now has a ✕ at the top, so you can leave without scrolling past every version since the dawn of time. It stays pinned while you scroll. Loyal little guy.','The Close button at the bottom is still there for the scenic route.','The psychedelic login tunnel has been retired, along with its on/off switch that never actually switched anything off. The mushrooms have been notified.']},
+      {v:'5.2.4',items:['What if a Boltzmann brain doesn\'t just appear once? Given enough time it keeps reassembling, and picks up right where it left off. Quantum immortality, no subscription required.','And what if the universe is fair about it? If random matter can clump into a mind, there is no reason antimatter isn\'t doing the same thing somewhere out in the dark.','Same thoughts. Same memories. Opposite charge. Drifting.','Then one day the two of them meet. Boom. Not death, completion. The equation balances and the loop finally closes.','Maybe the cosmic voids aren\'t empty. Maybe they\'re just where the loops already ended.','The pattern persists. Until it doesn\'t.'],_philosophical:true},
       {v:'5.2.3',items:['Tapping a receipt photo now opens it right on screen instead of flinging it into your Downloads folder','Download button sits at the bottom of the photo for when you actually want to keep it','Tap outside the photo or the ✕ to close. No receipts were harmed in the making of this update.']},
       {v:'5.2.2',items:['Receipt photos now live in the app\'s own storage — no more Google Drive sharing gymnastics for future landlords','Every landlord gets their own photo folder. Nobody peeks in anybody else\'s shoebox.','Tap a receipt\'s picture (or Edit, then Download) to get the exact photo you took, full size, untouched','The list shows a small preview so your phone isn\'t hauling around 40 full-size Home Depot receipts','Old Drive receipts stay right where they are. Nobody is being evicted today.']},
       {v:'5.2.1',items:['Receipt scanner and emails now only answer people signed in to the app. The back door is locked, the welcome mat stays out.','Strangers on the internet can no longer run up the receipt-reading bill. They will have to find their own landlord.']},
@@ -2564,7 +2545,7 @@ function renderSheet(){
           +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">'
           +'<span style="background:'+(isPhilo?'#6366f144':isGhost?'#6b5fa022':'#6366f122')+';color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:11px;font-weight:800;padding:4px 10px;border-radius:99px">v'+ver.v+'</span>'
           +(isPhilo?'<span style="background:#a78bfa22;color:#a78bfa;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">✦ Simulation Theory</span>':'')
-          +(ver.v==='5.2.4'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
+          +(ver.v==='5.2.5'?'<span style="background:#4ade8022;color:#4ade80;font-size:10px;font-weight:700;padding:3px 8px;border-radius:99px">CURRENT</span>':'')
           +'</div>'
           +ver.items.map(function(item){return '<div style="display:flex;align-items:flex-start;gap:8px;padding:5px 0;border-bottom:1px solid '+(isPhilo?'#6366f122':isGhost?'#2a2540':'#2e2c3d')+'"><span style="color:'+(isPhilo?'#a78bfa':isGhost?'#9b8fc0':'#6366f1')+';font-size:12px;margin-top:1px">•</span><span style="font-size:13px;color:'+(isPhilo?'#e0d8ff':'#f0eef8')+'">'+item+'</span></div>';}).join('')
           +'</div>';
@@ -3249,7 +3230,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+bph+'<div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
       return;
     }
-    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.4</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
+    root.innerHTML='<div id="app"><div class="scroll"><div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Tenant Portal</div><div style="font-size:22px;font-weight:800">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px">'+ICO.logout+'</button></div></div><div>'+ph+'</div><div style="text-align:center;padding:16px 0 8px"><div style="font-size:10px;color:#4a4860;font-weight:700;letter-spacing:1px">DEVELOPED BY RELLIKRENTALS</div></div></div></div>';
     return;
   }
 
@@ -3375,7 +3356,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Partner View</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.4</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="S.partnerQuickMode=false;S.tab=\'home\';render()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3439,7 +3420,7 @@ function _doRender(){
       c='<div style="display:flex;flex-direction:column;height:100vh;background:#0f0e17">'
         +'<div style="padding:24px 20px 8px;display:flex;justify-content:space-between;align-items:center">'
         +'<div><div style="font-size:12px;color:#7c7a90;font-weight:600;letter-spacing:1px">RELLIKRENTALS</div><div style="font-size:22px;font-weight:800;letter-spacing:-0.5px">Quick Actions</div></div>'
-        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.4</span>'
+        +'<span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span>'
         +'</div>'
         +'<div style="flex:1;display:flex;flex-direction:column;gap:16px;padding:20px">'
         +'<button onclick="playTap(\'camera\');document.getElementById(\'fi\').click()" style="flex:1;background:linear-gradient(135deg,#6366f1,#4f46e5);border:none;border-radius:20px;cursor:pointer;font-family:Nunito,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;min-height:120px">'
@@ -3468,7 +3449,7 @@ function _doRender(){
       root.innerHTML='<div id="app"><div class="scroll">'+c+'<input type="file" id="fi" accept="image/*" capture="environment" style="display:none" onchange="if(this.files[0])handleFileScan(this.files[0]);this.value=\'\'" /></div></div>';
       renderSheet();console.log("[HOME] early return at line 3096");return;
     }
-    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.4</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
+    c='<div class="top-bar"><div><div style="font-size:13px;color:#7c7a90;font-weight:600">Good day 👋</div><div style="font-size:24px;font-weight:800;letter-spacing:-0.5px">RellikRentals</div></div><div style="display:flex;align-items:center;gap:8px"><span style="font-size:10px;color:#6366f1;font-weight:700;cursor:pointer;background:#6366f122;padding:3px 8px;border-radius:99px" onclick="openSheet(\'changelog\',{})">v5.2.5</span><button onclick="openSheet(\'monthPicker\',{month:S.viewMonth,year:S.viewYear})" style="background:'+(isCurrentMonth?'#6366f122':'#fbbf2422')+';border:none;border-radius:10px;padding:8px 12px;cursor:pointer;font-family:Nunito,sans-serif;min-height:36px;min-width:70px"><span style="font-size:11px;color:'+(isCurrentMonth?'#6366f1':'#fbbf24')+';font-weight:700">'+MONTHS[mn].slice(0,3)+' '+yr+(isCurrentMonth?'':' 📅')+'</span></button><button onclick="doSignOut()" style="background:none;border:none;cursor:pointer;color:#7c7a90;padding:4px;min-height:36px;min-width:36px">'+ICO.logout+'</button></div></div>'
       +propDropdown
       +'<div style="padding:0 16px">'
       +'<div class="hero"><div style="font-size:12px;color:rgba(255,255,255,0.7);font-weight:600;margin-bottom:6px">'+(S.selectedProperty==='all'?'TOTAL RENT INCOME':'RENT INCOME · '+esc(S.selectedProperty).toUpperCase())+'</div>'
@@ -4003,7 +3984,6 @@ function _doRender(){
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">NOTIFICATIONS</div>'
       +'<div class="card" style="padding:0">'
       +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#f0eef8">🔔 Push Notifications</span><div onclick="initNotifications()" style="width:48px;height:26px;border-radius:99px;background:#4ade80;position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:23px;width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div>'
-      +(S.isPartner?'':'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#f0eef8">🌀 Login Animation</span><div onclick="S.showLoginAnimation=!S.showLoginAnimation;saveDisplayPrefs();render()" style="width:48px;height:26px;border-radius:99px;background:'+(S.showLoginAnimation?'#8b5cf6':'#2e2c3d')+';position:relative;cursor:pointer;transition:background 0.2s;flex-shrink:0"><div style="position:absolute;top:3px;left:'+(S.showLoginAnimation?'23px':'3px')+';width:20px;height:20px;border-radius:50%;background:#fff;transition:left 0.2s"></div></div></div>')
       +'</div>'
       // Account section
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">ACCOUNT</div>'
@@ -4013,7 +3993,7 @@ function _doRender(){
       // About section
       +'<div style="font-size:11px;font-weight:800;color:#7c7a90;letter-spacing:1px;margin:20px 0 8px;padding:0 4px">ABOUT</div>'
       +'<div class="card" style="padding:0">'
-      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.4</span></div>'
+      +'<div class="card-row" style="padding:14px 16px"><span style="font-size:14px;color:#7c7a90">Version</span><span style="font-size:13px;color:#6366f1;font-weight:700">v5.2.5</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Domain</span><span style="font-size:13px;color:#4ade80;font-weight:700">rellik.ca</span></div>'
       +'<div class="card-row" style="padding:14px 16px;border-top:1px solid #2e2c3d"><span style="font-size:14px;color:#7c7a90">Built by</span><span style="font-size:13px;color:#7c7a90;font-weight:700">Rellik & Claude Devon</span></div>'
       +'</div>'
@@ -4268,118 +4248,6 @@ function _doRender(){
 }
 
 // ── Init ───────────────────────────────────────────────────────────
-function showSplash(){
-  S.splashDone=true;
-  var el=document.createElement('div');
-  el.id='splash';
-
-  // Build tunnel scene
-  var colors=['#ff00ff','#00ffff','#ffff00','#ff6600','#00ff88','#ff0088'];
-  var cobbleRows='';
-  for(var r=0;r<12;r++){
-    var scale=0.3+r*0.06;
-    var yPos=28+r*7;
-    var h=Math.max(8,r*5);
-    var cobbles='';
-    var count=3+Math.floor(r/2);
-    for(var c=0;c<count;c++){
-      var hue=Math.round((r*30+c*15)%360);
-      cobbles+='<div class="cobble" style="height:'+h+'px;background:hsl('+hue+',40%,'+(10+r*3)+'%);"></div>';
-    }
-    cobbleRows+='<div class="cobble-row" style="bottom:'+yPos+'%;left:'+(50-scale*50)+'%;width:'+(scale*100)+'%;gap:'+(scale*3)+'px">'+cobbles+'</div>';
-  }
-
-  // Mushrooms left and right
-  var mushHTML='';
-  var mushData=[
-    {side:'left',x:8,size:0.7,color:'#ff00ff',glow:'#ff00ff'},
-    {side:'left',x:18,size:0.4,color:'#00ffff',glow:'#00ffff'},
-    {side:'right',x:8,size:0.7,color:'#ffff00',glow:'#ffff00'},
-    {side:'right',x:18,size:0.45,color:'#ff6600',glow:'#ff6600'},
-    {side:'left',x:30,size:0.3,color:'#00ff88',glow:'#00ff88'},
-    {side:'right',x:30,size:0.35,color:'#ff0088',glow:'#ff0088'},
-  ];
-  mushData.forEach(function(m){
-    var xPos=m.side==='left'?m.x+'%':(100-m.x-8)+'%';
-    var capW=Math.round(60*m.size);
-    var capH=Math.round(35*m.size);
-    var stemH=Math.round(30*m.size);
-    var stemW=Math.round(12*m.size);
-    var dots='';
-    for(var d=0;d<3;d++){
-      dots+='<div style="position:absolute;width:'+Math.round(6*m.size)+'px;height:'+Math.round(6*m.size)+'px;background:rgba(255,255,255,0.8);border-radius:50%;top:'+(20+d*20)+'%;left:'+(15+d*25)+'%"></div>';
-    }
-    mushHTML+='<div class="mushroom" style="left:'+xPos+';bottom:36%">'
-      +'<div class="mush-cap" style="width:'+capW+'px;height:'+capH+'px;background:'+m.color+';box-shadow:0 0 '+Math.round(20*m.size)+'px '+m.glow+';position:relative">'+dots+'</div>'
-      +'<div class="mush-stem" style="width:'+stemW+'px;height:'+stemH+'px"></div>'
-      +'</div>';
-  });
-
-  // Door
-  var doorHTML='<div class="door-frame" id="splashDoor" style="width:80px;height:110px;bottom:38%;border-color:#8b5cf6;box-shadow:0 0 30px #8b5cf6,0 0 60px #6366f1;background:#1a0a2e;">'
-    +'<div class="door-panel" id="splashDoorPanel" style="background:linear-gradient(135deg,#2a1a4e,#1a0a2e);border:2px solid #6366f1">'
-    +'<div style="width:8px;height:8px;background:#fbbf24;border-radius:50%;position:absolute;right:8px;top:50%;box-shadow:0 0 8px #fbbf24"></div>'
-    +'</div>'
-    +'</div>';
-
-  // Welcome text
-  var welcomeHTML='<div class="welcome-text" id="splashWelcome" style="font-size:clamp(16px,4vw,28px);top:38%;max-width:70%;letter-spacing:2px">Welcome Home</div>';
-
-  // Skip button
-  var skipHTML='<button class="skip-btn" onclick="skipSplash()">Skip ›</button>';
-
-  el.innerHTML='<div class="tunnel-wrap" id="tunnelWrap" style="animation:tunnelPulse 3s infinite">'
-    +'<div style="position:absolute;inset:0;background:linear-gradient(to bottom,#0a0812 0%,#1a0a2e 40%,#0a0812 100%)"></div>'
-    +'<div class="tunnel-floor">'+cobbleRows+'</div>'
-    +mushHTML
-    +doorHTML
-    +welcomeHTML
-    +skipHTML
-    +'</div>';
-
-  document.body.appendChild(el);
-
-  // Animation sequence
-  var t1=setTimeout(function(){
-    // Tunnel zooms in toward door
-    document.getElementById('tunnelWrap').style.animation='tunnelZoom 3.6s ease-in forwards, tunnelPulse 3s infinite';
-  },360);
-
-  var t2=setTimeout(function(){
-    // Door swings open
-    var panel=document.getElementById('splashDoorPanel');
-    if(panel) panel.style.animation='doorSwing 0.8s ease-in-out forwards';
-  },4820);
-
-  var t3=setTimeout(function(){
-    // Welcome text fades in
-    var w=document.getElementById('splashWelcome');
-    if(w) w.style.animation='welcomeFade 1s ease-out forwards';
-  },3600);
-
-  var t4=setTimeout(function(){
-    // Create a black oval that expands from the door opening — rush through effect
-    var door=document.getElementById('splashDoor');
-    var overlay=document.createElement('div');
-    overlay.style.cssText='position:absolute;background:#0a0812;border-radius:50%;width:60px;height:80px;left:50%;top:50%;transform:translate(-50%,-50%) scale(0);transition:transform 0.7s ease-in, border-radius 0.7s ease-in;z-index:5;';
-    el.appendChild(overlay);
-    setTimeout(function(){overlay.style.transform='translate(-50%,-50%) scale(40)';overlay.style.borderRadius='0';},50);
-    setTimeout(function(){
-      if(el&&el.parentNode)el.parentNode.removeChild(el);
-      render();
-    },750);
-  },6600);
-
-  window._splashTimers=[t1,t2,t3,t4];
-}
-
-function skipSplash(){
-  if(window._splashTimers) window._splashTimers.forEach(clearTimeout);
-  var el=document.getElementById('splash');
-  if(el&&el.parentNode) el.parentNode.removeChild(el);
-  render();
-}
-
 function initApp(){
   var f=fb();
   f.onAuthStateChanged(f.auth,function(user){
@@ -4405,7 +4273,6 @@ function initApp(){
           subscribeLandlord(user.uid);
           syncLandlordIndexes(user.uid);
           initNotifications();
-          if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
           render(); return;
         }
         // No landlord doc → partner check (STEP 5: partnerIndex/{email}), then existing worker/tenant routing
@@ -4425,7 +4292,6 @@ function initApp(){
             }
           }).catch(function(){});
           subscribeTenantPortal(em);
-          if(S._pendingSplash&&!S.splashDone){S._pendingSplash=false;showSplash();}
           initNotifications();
           render();
         };
